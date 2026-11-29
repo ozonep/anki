@@ -1,4 +1,4 @@
-// Copyright: Ankitects Pty Ltd and contributors
+// Copyright: Anki Software, LLC and contributors
 // License: GNU AGPL, version 3 or later; http://www.gnu.org/licenses/agpl.html
 
 import {
@@ -154,11 +154,12 @@ export function rwkvModelEstimates(
             ? LOWRANK_RANGES[precision][size]
             : undefined;
         const losses = LOSSES[size];
-        const instantLoss = layout === "shared"
-            ? losses.sharedInstant
-            : layout === "paired"
-            ? losses.pairedInstant
-            : losses.instant;
+        let instantLoss = losses.instant;
+        if (layout === "shared") {
+            instantLoss = losses.sharedInstant;
+        } else if (layout === "paired") {
+            instantLoss = losses.pairedInstant;
+        }
         return {
             size,
             perCardAndNote: card + note,

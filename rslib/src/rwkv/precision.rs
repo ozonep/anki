@@ -1,4 +1,4 @@
-// Copyright: Ankitects Pty Ltd and contributors
+// Copyright: Anki Software, LLC and contributors
 // License: GNU AGPL, version 3 or later; http://www.gnu.org/licenses/agpl.html
 
 //! Compact card/note state. Computation and the shared scopes remain f32.
@@ -8,12 +8,11 @@
 //! - Plain (`Int8`, `Int4`, precision bytes 8 / 4): one f32 scale per matrix
 //!   row and float16 shift vectors.
 //! - Compact (`Int8Compact`, `Int4Compact`, precision bytes 0x18 / 0x14): one
-//!   float16 scale per matrix row (abs-max / limit, clamped to 65,504, 1.0
-//!   when it rounds to zero) and int8 shift codes with one float16 scale per
-//!   vector. This is the training repository's `hx8` state rounding
-//!   (`int_row_quant(bits | F16_SCALE)`). The float16 clamp keeps every
-//!   stored value finite, so a long, drifting card saturates instead of
-//!   overflowing.
+//!   float16 scale per matrix row (abs-max / limit, clamped to 65,504, 1.0 when
+//!   it rounds to zero) and int8 shift codes with one float16 scale per vector.
+//!   This is the training repository's `hx8` state rounding
+//!   (`int_row_quant(bits | F16_SCALE)`). The float16 clamp keeps every stored
+//!   value finite, so a long, drifting card saturates instead of overflowing.
 //!
 //! A third layout (`LowRankInt8`, precision byte 0x28, and `LowRankInt6`,
 //! 0x26) stores every card / note head as a rank-c product of int8 or int6
@@ -104,7 +103,8 @@ impl StatePrecision {
             LOWRANK_INT6_POLICY => Ok(Self::CompactLowRankInt6(RankSchedule::DEFAULT)),
             LOWRANK_BY_SIZE_POLICY => Ok(Self::CompactLowRankBySize(RankSchedule::DEFAULT)),
             _ => {
-                let policies: [(&str, fn(RankSchedule) -> Self); 3] = [
+                type Policy = (&'static str, fn(RankSchedule) -> StatePrecision);
+                let policies: [Policy; 3] = [
                     (LOWRANK_POLICY, Self::CompactLowRank),
                     (LOWRANK_INT6_POLICY, Self::CompactLowRankInt6),
                     (LOWRANK_BY_SIZE_POLICY, Self::CompactLowRankBySize),
@@ -322,7 +322,7 @@ impl StatePrecision {
                 })
                 .collect();
             if lowrank::batch_writes() > 1 {
-                lowrank::encode_layers::<{ lowrank::BATCH_LANES }>(
+                lowrank::encode_layers::<{ lowrank::REPLAY_BATCH_LANES }>(
                     &mut layer_writes,
                     schedule,
                     factors,

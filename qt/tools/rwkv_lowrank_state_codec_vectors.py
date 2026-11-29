@@ -1,4 +1,4 @@
-# Copyright: Ankitects Pty Ltd and contributors
+# Copyright: Anki Software, LLC and contributors
 # License: GNU AGPL, version 3 or later; http://www.gnu.org/licenses/agpl.html
 
 """Codec vectors for the low-rank card / note state (precision bytes 0x28, 0x26).
@@ -54,7 +54,7 @@ def main() -> None:
     repo, out = Path(sys.argv[1]).resolve(), Path(sys.argv[2])
     int6 = sys.argv[3:] == ["q6"]
     sys.path.insert(0, str(repo))
-    import torch
+    import torch  # type: ignore[import-not-found]
     from scripts import state_lowrank as sl
 
     torch.set_num_threads(1)
@@ -105,12 +105,18 @@ def main() -> None:
                 rows = [e for e in range(ENTITIES) if t == 0 or (t + e) % 7 != 6]
                 idx = torch.tensor(rows)
                 R = len(rows)
-                w = torch.exp(-torch.exp(torch.rand(R, HEADS, K, generator=g) * 3.5 - 3.0))
+                w = torch.exp(
+                    -torch.exp(torch.rand(R, HEADS, K, generator=g) * 3.5 - 3.0)
+                )
                 kd = torch.randn(R, HEADS, K, generator=g)
                 kd = kd / kd.norm(dim=-1, keepdim=True)
                 a = torch.rand(R, HEADS, K, generator=g)
                 k = torch.randn(R, HEADS, K, generator=g) / K**0.5
-                v = torch.randn(R, HEADS, K, generator=g) / K**0.5 * scale[idx][:, None, None]
+                v = (
+                    torch.randn(R, HEADS, K, generator=g)
+                    / K**0.5
+                    * scale[idx][:, None, None]
+                )
                 if t == 7:
                     v[0] = 0.0  # a zero value: its direction is dropped from the basis
                 S = state[idx]
@@ -121,7 +127,9 @@ def main() -> None:
                     + v.unsqueeze(-1) * k.unsqueeze(-2)
                 )
                 count[idx] += 1
-                stored, lf, rf, r_eff = encode_with_right(codec, nxt, left[idx], v, count[idx])
+                stored, lf, rf, r_eff = encode_with_right(
+                    codec, nxt, left[idx], v, count[idx]
+                )
                 state[idx] = stored
                 left[idx] = lf
                 entries = []
@@ -180,7 +188,9 @@ def pack(codes, bits):
 
 def int6_quant_vectors(torch, sl, g, b64):
     """Synthetic vectors and the scorer's int6 rounding of each."""
-    from scripts.small_model_wkv import round_scale_f16
+    from scripts.small_model_wkv import (
+        round_scale_f16,
+    )
 
     vectors = []
     for K in (16, 32):

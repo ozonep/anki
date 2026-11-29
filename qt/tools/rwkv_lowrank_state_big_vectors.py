@@ -1,4 +1,4 @@
-# Copyright: Ankitects Pty Ltd and contributors
+# Copyright: Anki Software, LLC and contributors
 # License: GNU AGPL, version 3 or later; http://www.gnu.org/licenses/agpl.html
 
 """Model-level parity vectors for the low-rank card / note state on the big model.
@@ -43,7 +43,7 @@ os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
 sys.path.insert(0, os.getcwd())
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from rwkv_compact_state_big_vectors import (  # noqa: E402
+from rwkv_compact_state_big_vectors import (  # type: ignore[import-not-found]  # noqa: E402
     COMPACT8,
     SWEEP,
     cq,
@@ -52,13 +52,21 @@ from rwkv_compact_state_big_vectors import (  # noqa: E402
 
 del install_state_quant_model  # installed by the import above
 
-import numpy as np  # noqa: E402
-import torch  # noqa: E402
-from rwkv import data_processing as dp  # noqa: E402
-from rwkv.data_processing import add_segment_features, get_rwkv_data  # noqa: E402
-from rwkv.prepare_batch import prepare  # noqa: E402
-from scripts import compress_common as cc  # noqa: E402
-from scripts import sm31_inputs, state_lowrank  # noqa: E402
+import numpy as np  # type: ignore[import-not-found]  # noqa: E402
+import torch  # type: ignore[import-not-found]  # noqa: E402
+from rwkv import data_processing as dp  # type: ignore[import-not-found]  # noqa: E402
+from rwkv.data_processing import (  # type: ignore[import-not-found]  # noqa: E402
+    add_segment_features,
+    get_rwkv_data,
+)
+from rwkv.prepare_batch import prepare  # type: ignore[import-not-found]  # noqa: E402
+from scripts import (  # noqa: E402
+    compress_common as cc,
+)
+from scripts import (  # noqa: E402
+    sm31_inputs,
+    state_lowrank,
+)
 
 # (label, low-rank codec label or None for the float32 state)
 FORMATS = [("fp32", None), ("t24", "lr2.16.4q8x8"), ("t24_q6", "lr2.16.4q6x8")]
@@ -149,9 +157,7 @@ def main() -> None:
                 cq.set_state_streams(model, (0, 0), (0, 0))
             else:
                 state_lowrank.set_fork(codec(spec))
-                cq.set_state_streams(
-                    model, (COMPACT8, COMPACT8), (COMPACT8, COMPACT8)
-                )
+                cq.set_state_streams(model, (COMPACT8, COMPACT8), (COMPACT8, COMPACT8))
             values[label] = outputs(batch, rows)
         state_lowrank.set_fork(None)
         cq.set_state_streams(model, (0, 0), (0, 0))
@@ -184,9 +190,7 @@ def main() -> None:
             )
         for label, _ in FORMATS[1:]:
             difference = max(
-                abs(a - b)
-                for row in out_rows
-                for a, b in zip(row["fp32"], row[label])
+                abs(a - b) for row in out_rows for a, b in zip(row["fp32"], row[label])
             )
             print(
                 f"user {user}: {T} rows, kept {count}; max |{label} - fp32| {difference:.3g}",

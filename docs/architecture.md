@@ -3,10 +3,10 @@
 
 # Anki Architecture
 
-<!-- <<<cog
+<!-- <<<<cog
 from cogdocs import get_file_contents
 cog.out(get_file_contents("architecture"))
->>> -->
+>>>> -->
 
 Very brief notes for now.
 
@@ -351,7 +351,7 @@ FSRS training-item extraction is model-family-aware:
   used by optimization and fold-based health checks.
   Their per-preset UI state is persisted in `deck_config.config.other` JSON as:
     - `fsrs7IncludeSameDayOptimize`
-    - `fsrs7EnableSchedulingPenalties` (absent means disabled)
+    - `fsrs7EnableSchedulingPenalties` (absent means enabled)
     - `fsrsEvaluationSearch` (separate search expression used by Evaluate /
       Check Health / Optimize comparison metrics; optimize training still uses
       `param_search`)
@@ -371,7 +371,7 @@ available parameters for compatibility with existing collections.
 
 FSRS optimization follows the training objective implemented in `fsrs-rs`,
 which includes L2 and, when enabled, scheduling penalties. FSRS-7 scheduling
-penalties are disabled by default. After optimization, Anki compares the current
+penalties are enabled by default. After optimization, Anki compares the current
 and computed FSRS-7 parameters on the same training targets and keeps the current
 parameters if their log loss is no worse. Existing parameters from older model
 families are preserved when there are fewer than 64 targets; with enough targets,
@@ -597,4 +597,4 @@ Current exact-vs-scalar status:
   public S90. They give 90% recall at that interval. Standard recall searches
   and ordering use the resolved preset's full model.
 
-<!-- <<<end>>> -->
+<!-- <<<<end>>>> -->

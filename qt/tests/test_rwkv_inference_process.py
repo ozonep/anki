@@ -1,4 +1,4 @@
-# Copyright: Ankitects Pty Ltd and contributors
+# Copyright: Anki Software, LLC and contributors
 # License: GNU AGPL, version 3 or later; http://www.gnu.org/licenses/agpl.html
 
 from __future__ import annotations
@@ -518,7 +518,7 @@ def test_rsbridge_rwkv_queue_scoring_returns_an_exception_for_invalid_state(
         state_precision="cards_int4_notes_int8",
         model="sm40",
     )
-    invalid_answer = {**_RWKV_REVIEWS[0], "duration": -10}
+    answer = _RWKV_REVIEWS[0]
 
     def input_row(review, *, is_query):
         return (
@@ -534,11 +534,19 @@ def test_rsbridge_rwkv_queue_scoring_returns_an_exception_for_invalid_state(
             True,
         )
 
-    runtime.warm_up_reviews([input_row(invalid_answer, is_query=False)], False)
+    runtime.warm_up_reviews([input_row(answer, is_query=False)], False)
 
-    with pytest.raises(Exception, match="RWKV card state:.*non-finite shift"):
-        runtime.predict_retrievability_many_from_warm_up(
-            [input_row(invalid_answer, is_query=True)]
+    # A damaged state holds a non-finite shift: overwrite the first f16 shift
+    # value of the packed card state with NaN (magic, precision byte, layer
+    # count, shift count, then the value). The bridge reports it as an
+    # exception, not a panic.
+    card_state, *other_states = runtime.warm_up_state(input_row(answer, is_query=True))
+    damaged = bytearray(card_state)
+    offset = len(b"ARWKVMODSTATE2") + 1 + 4 + 4
+    damaged[offset : offset + 2] = (0x7E00).to_bytes(2, "little")
+    with pytest.raises(Exception, match="non-finite shift") as invalid_state:
+        runtime.restore_warm_up_state(
+            *input_row(answer, is_query=True)[:4], bytes(damaged), *other_states
         )
 
     class Taskman:
@@ -552,28 +560,28 @@ def test_rsbridge_rwkv_queue_scoring_returns_an_exception_for_invalid_state(
 
     completed = []
     reviewer = Reviewer.__new__(Reviewer)
-    reviewer.card = SimpleNamespace(id=invalid_answer["card_id"])
+    reviewer.card = SimpleNamespace(id=answer["card_id"])
     reviewer.mw = SimpleNamespace(taskman=Taskman())
     monkeypatch.setattr(
         rwkv_scheduler,
         "prepare_reviewer_queue_order_async_work",
         lambda *_args, **_kwargs: object(),
     )
+
+    def score_with_invalid_state(*_args, **_kwargs):
+        raise invalid_state.value
+
     monkeypatch.setattr(
         rwkv_scheduler,
         "score_reviewer_queue_order_async_work",
-        lambda *_args, **_kwargs: runtime.predict_retrievability_many_from_warm_up(
-            [input_row(invalid_answer, is_query=True)]
-        ),
+        score_with_invalid_state,
     )
 
     reviewer._prepare_rwkv_queue_order_async(on_finished=completed.append)
 
     assert completed == [False]
     assert reviewer._rwkv_queue_refresh_in_flight is False
-    assert (
-        "RWKV card state: invalid RWKV compact state: non-finite shift" in caplog.text
-    )
+    assert "invalid RWKV compact state: non-finite shift" in caplog.text
 
 
 def _load_rsbridge_runtime(
@@ -1212,9 +1220,12 @@ def test_rsbridge_rwkv_answer_time_head_is_optional() -> None:
     assert all(0 <= value <= 1 for value in fast)
     assert abs(sum(buttons) - 1) < 1e-5
     thresholds = [2.0, 3.890878606256521, 4.0, 6.0, 8.0, 10.0, 15.0, 20.0, 30.0]
-    ((detailed_medians, detailed_fast, detailed_mixed, detailed_buttons, under),) = (
-        with_head.predict_answer_times_with_thresholds([later_day], history, thresholds)
+    (detailed,) = with_head.predict_answer_times_with_thresholds(
+        [later_day], history, thresholds
     )
+    detailed_medians, detailed_fast, detailed_mixed, detailed_buttons = detailed[:4]
+    under, recalibrated = detailed[4:]
+    assert recalibrated is None
     assert (detailed_medians, detailed_fast, detailed_mixed, detailed_buttons) == (
         medians,
         fast,
@@ -1239,6 +1250,31 @@ def test_rsbridge_rwkv_answer_time_head_is_optional() -> None:
     ) == [None]
     with pytest.raises(Exception, match="thresholds"):
         with_head.predict_answer_times_with_thresholds([later_day], history, [0.4])
+    # The answer-time recalibration (SM175): with an identity fit the
+    # recalibrated events are the raw joint ones (the instant head's grade
+    # probabilities times P(within S | grade)); an off-grid threshold has none.
+    assert with_head.answer_time_recalibrator() is not None
+    assert without_head.answer_time_recalibrator() is None
+    identity = [1.0, 2000.0, 2007.0, 1000.0, 60000.0] + [1.0, 0.0, 1.0, 0.0] * 30
+    with_head.set_answer_time_recalibration(identity)
+    assert with_head.answer_time_recalibration() == identity
+    grid = [2.0, 4.0, 6.0, 8.0, 10.0, 15.0, 20.0, 30.0]
+    ((*_, grid_under, within),) = with_head.predict_answer_times_with_thresholds(
+        [later_day], history, grid
+    )
+    assert within is not None and len(within) == len(grid)
+    for (recalled, good_or_easy, easy), row in zip(within, grid_under, strict=True):
+        assert abs(easy - buttons[3] * row[3]) < 1e-5
+        assert abs(good_or_easy - buttons[2] * row[2] - buttons[3] * row[3]) < 1e-5
+        assert abs(recalled - sum(buttons[g] * row[g] for g in (1, 2, 3))) < 1e-5
+    ((*_, off_grid),) = with_head.predict_answer_times_with_thresholds(
+        [later_day], history, thresholds
+    )
+    assert off_grid is None
+    with pytest.raises(Exception, match="recalibration"):
+        with_head.set_answer_time_recalibration([1.0])
+    with_head.set_answer_time_recalibration(None)
+    assert with_head.answer_time_recalibration() is None
     assert with_head.predict_answer_times([same_day], history) == [None]
     assert without_head.predict_answer_times([later_day], history) == [None]
     # The SM117 heads (format 2) also answer a same-day query.
@@ -1338,9 +1374,10 @@ def test_rsbridge_rwkv_family_pair_serves_instant_and_two_head_keeps_curve(
     # the family wiring (SM114): Small pairs the show-time retrain (SM92) with
     # the longer Small Instant-Only model (SM113), Tiny the Tiny two-head
     # model (SM106) with the longer cool-down for Tiny (SM115) (until
-    # 2026-11-16: SM98 and SM101). Instant recall and buttons come from the
-    # Instant-Only model, the curve recall, intervals and S90 from the
-    # two-head model. The longer Instant-Only models (SM113, SM115) have
+    # 2026-11-16: SM98 and SM101). The six-layer Tiny pair combines both
+    # instant heads (SM170). Other pairs use the Instant-Only model for recall
+    # and buttons. The two-head model provides curve recall, intervals and S90.
+    # The longer Instant-Only models (SM113, SM115) have
     # their own answer-time head (SM119), the older ones (SM98, SM101) not.
     root = Path(__file__).resolve().parents[2]
     rsbridge = _import_rsbridge(root)
@@ -1413,19 +1450,38 @@ def test_rsbridge_rwkv_family_pair_serves_instant_and_two_head_keeps_curve(
     instant_out = replay_and_query(
         load(instant_model, f"{instant_model}/weights.f32.bin")
     )
-    # Instant recall and buttons from the Instant-Only model; curve recall,
-    # current interval and S90, intervals and S90s from the two-head model.
-    assert (pair_out[0], pair_out[6]) == (instant_out[0], instant_out[6])
+    tiny_ensemble = (two_head, instant_model) == ("sm130th", "sm130io")
+
+    def ensemble_recall(instant_recall: float, two_head_recall: float) -> float:
+        instant_odds = instant_recall / (1 - instant_recall)
+        two_head_odds = two_head_recall / (1 - two_head_recall)
+        combined_odds = instant_odds**0.69 * two_head_odds**0.31
+        return combined_odds / (1 + combined_odds)
+
+    if tiny_ensemble:
+        expected_recall = ensemble_recall(instant_out[0], alone_out[0])
+        assert pair_out[0] == pytest.approx(expected_recall)
+        successful_buttons = instant_out[6][1:]
+        scale = expected_recall / sum(successful_buttons)
+        assert pair_out[6] == pytest.approx(
+            (1 - expected_recall, *(p * scale for p in successful_buttons))
+        )
+    else:
+        assert (pair_out[0], pair_out[6]) == (instant_out[0], instant_out[6])
     assert pair_out[1:6] == alone_out[1:6]
     assert pair_out[1] is not None and instant_out[1] is None
-    # After replaying answers, resident recall from the Instant-Only model.
     reviews = [args(review, False) for review in _RWKV_REVIEWS[:3]]
     query = args(dict(_RWKV_REVIEWS[3], elapsed_days=3, elapsed_seconds=259200), True)
     for runtime in (alone, instant, paired):
         runtime.warm_up_reviews(reviews, False)
     paired_r = paired.predict_retrievability_many_from_warm_up([query])
-    assert paired_r == instant.predict_retrievability_many_from_warm_up([query])
-    assert paired_r != alone.predict_retrievability_many_from_warm_up([query])
+    instant_r = instant.predict_retrievability_many_from_warm_up([query])
+    alone_r = alone.predict_retrievability_many_from_warm_up([query])
+    if tiny_ensemble:
+        assert paired_r == pytest.approx([ensemble_recall(instant_r[0], alone_r[0])])
+    else:
+        assert paired_r == instant_r
+        assert paired_r != alone_r
     with pytest.raises(Exception):
         alone.restore_cache_state(paired.cache_state())
     with pytest.raises(Exception):
