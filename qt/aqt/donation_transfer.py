@@ -10,7 +10,6 @@ in a row have failed."""
 from __future__ import annotations
 
 import logging
-import re
 from collections.abc import Callable
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -22,9 +21,12 @@ from aqt import gui_hooks
 from aqt.donation_campaign import (
     AUTO_UPLOAD,
     COLLECTION_ID,
+    CONSENT_TEXT_VERSION,
+    PUBLIC_SHARING,
     RELAY_CONSENT,
     REMINDER,
     CampaignDialog,
+    valid_collection_id,
 )
 from aqt.donation_sharing import (
     SHARED_DECKS,
@@ -83,11 +85,8 @@ def _next_month() -> int:
 
 
 def _collection_id(col: Collection) -> str:
-    value = col.get_config(COLLECTION_ID)
-    if isinstance(value, str) and re.fullmatch(
-        r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", value
-    ):
-        return value
+    if existing := valid_collection_id(col.get_config(COLLECTION_ID)):
+        return existing
     value = str(uuid4())
     col.set_config(COLLECTION_ID, value)
     return value
@@ -129,12 +128,20 @@ def _export(
     ).failure(on_failure).run_in_background()
 
 
-def _upload(path: Path, collection_id: str) -> CampaignUpload:
+def _upload(path: Path, collection_id: str, public_sharing: bool) -> CampaignUpload:
+    from anki.utils import version_with_build
     from aqt.donation_upload import CampaignUpload
 
-    return CampaignUpload(
-        path, UPLOAD_BROKER, {"X-Collection-ID": collection_id}, MAX_DIRECT_BYTES
-    )
+    headers = {
+        "X-Collection-ID": collection_id,
+        # Labels for the campaign's upload log; Dropbox never gets them.
+        "X-Campaign-Client": "anki-rwkv",
+        "X-Campaign-Client-Version": version_with_build(),
+        # The donor's saved answer, so the campaign knows if it may republish.
+        "X-Campaign-Public-Sharing": "yes" if public_sharing else "no",
+        "X-Campaign-Consent-Text": CONSENT_TEXT_VERSION,
+    }
+    return CampaignUpload(path, UPLOAD_BROKER, headers, MAX_DIRECT_BYTES)
 
 
 class TransferDialog(QDialog):
@@ -275,7 +282,9 @@ class Transfer:
             if not consent or _active is not self:
                 self._close()
                 return
-        self.upload = _upload(self.path, self.collection_id)
+        self.upload = _upload(
+            self.path, self.collection_id, profile.get(PUBLIC_SHARING) is True
+        )
         if self.dialog is not None:
             self.dialog.show_progress(0)
             qconnect(self.upload.progress, self.dialog.show_progress)

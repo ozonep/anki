@@ -12,6 +12,7 @@ from requests.exceptions import ConnectionError
 
 import aqt
 from anki.collection import Collection
+from anki.utils import version_with_build
 from aqt import donation_campaign as campaign
 from aqt import donation_transfer as transfer
 from aqt.preferences import Preferences
@@ -22,7 +23,9 @@ from aqt.qt import (
     QDialogButtonBox,
     QLabel,
     QObject,
+    QPushButton,
     QTimer,
+    QVBoxLayout,
     QWidget,
     pyqtSignal,
 )
@@ -36,10 +39,13 @@ class FakeUpload(QObject):
     progress = pyqtSignal(int)
     done = pyqtSignal(int)
 
-    def __init__(self, path, collection_id, inspect=None, result=True):
+    def __init__(
+        self, path, collection_id, public_sharing=False, inspect=None, result=True
+    ):
         super().__init__()
         self.path = path
         self.collection_id = collection_id
+        self.public_sharing = public_sharing
         self.inspect = inspect
         self.result = result
         self.started = self.stopped = False
@@ -253,6 +259,9 @@ def test_one_time_upload_from_invitation(tmp_path, monkeypatch, valid_receipt, c
     app = QApplication.instance() or QApplication(["anki-upload-test"])
     synced_id = "f8098c7e-e2cd-461d-a57f-a9155a404e4d"
     broker_ids = []
+    clients = []
+    sharing_headers = []
+    consent_texts = []
     uploaded = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -260,6 +269,19 @@ def test_one_time_upload_from_invitation(tmp_path, monkeypatch, valid_receipt, c
             body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
             if self.path in ("/v1/upload-link", "/v1/upload-session"):
                 broker_ids.append(self.headers.get("X-Collection-ID"))
+                clients.append(
+                    (
+                        self.headers.get("X-Campaign-Client"),
+                        self.headers.get("X-Campaign-Client-Version"),
+                    )
+                )
+                sharing_headers.append(self.headers.get("X-Campaign-Public-Sharing"))
+                consent_texts.append(self.headers.get("X-Campaign-Consent-Text"))
+            else:
+                # Dropbox never gets the client labels or the sharing choice.
+                assert self.headers.get("X-Campaign-Client") is None
+                assert self.headers.get("X-Campaign-Public-Sharing") is None
+                assert self.headers.get("X-Campaign-Consent-Text") is None
             if self.path == "/v1/upload-link":
                 response = {"link": origin + "/collection"}
             elif self.path == "/v1/upload-session":
@@ -330,6 +352,9 @@ def test_one_time_upload_from_invitation(tmp_path, monkeypatch, valid_receipt, c
         dialog = app.activeModalWidget()
         assert dialog.proceed.text() == "Upload my collection"
         assert not dialog.findChild(campaign.QCheckBox).isChecked()
+        assert not dialog.findChild(
+            campaign.QCheckBox, "campaignPublicSharing"
+        ).isChecked()
         dialog.proceed.click()
 
     try:
@@ -337,6 +362,10 @@ def test_one_time_upload_from_invitation(tmp_path, monkeypatch, valid_receipt, c
         campaign._invite(mw, campaign.Campaign(REQUEST_URL, None))
         wait_until_idle(app)
         assert broker_ids == [synced_id]
+        assert clients == [("anki-rwkv", version_with_build())]
+        # The checkbox was left unchecked, so the request says no.
+        assert sharing_headers == ["no"]
+        assert consent_texts == [campaign.CONSENT_TEXT_VERSION]
         assert progress[0] == (100, 0, col.tr.qt_misc_campaign_uploading(percent=0))
         assert progress[-1] == (100, 100, col.tr.qt_misc_campaign_waiting_for_receipt())
         if chunked:
@@ -484,7 +513,12 @@ def test_monthly_upload_enrollment_and_due_startup(tmp_path, monkeypatch):
         checkbox = campaign.QCheckBox()
         prefs = SimpleNamespace(
             prof=mw.pm.profile,
-            form=SimpleNamespace(campaign_monthly=checkbox),
+            mw=mw,
+            form=SimpleNamespace(
+                campaign_monthly=checkbox,
+                campaign_public=campaign.QCheckBox(),
+                campaign_id_layout=campaign.QVBoxLayout(),
+            ),
             setup_network=Mock(),
             update_network=Mock(),
         )
@@ -904,6 +938,110 @@ def test_invitation_shows_the_current_sharing_state(tmp_path, monkeypatch):
         mw.close()
 
 
+@pytest.mark.parametrize(
+    ("saved", "click", "button", "stored"),
+    [
+        (None, False, "Upload my collection", None),
+        (None, True, "Upload my collection", True),
+        (True, False, "Upload my collection", True),
+        (True, True, "Upload my collection", None),
+        (None, True, "Later", None),
+        (True, True, "Later", True),
+        (True, True, "Don’t remind me", True),
+    ],
+)
+def test_invitation_stores_the_public_sharing_choice_only_on_upload(
+    tmp_path, monkeypatch, saved, click, button, stored
+):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication([])
+    mw = QWidget()
+    col = Collection(str(tmp_path / "public.anki2"))
+    mw.col = col
+    mw.pm = SimpleNamespace(profile={}, save=Mock())
+    if saved:
+        mw.pm.profile[campaign.PUBLIC_SHARING] = True
+    use_tr(monkeypatch, col)
+    stored_at_prepare = []
+
+    def prepare(mw, automatic, scheduled=False):
+        stored_at_prepare.append(mw.pm.profile.get(campaign.PUBLIC_SHARING))
+
+    monkeypatch.setattr(transfer, "prepare", prepare)
+    shown = []
+
+    def answer():
+        dialog = app.activeModalWidget()
+        public = dialog.findChild(campaign.QCheckBox, "campaignPublicSharing")
+        monthly = dialog.findChild(campaign.QCheckBox)
+        # The new checkbox comes right after the monthly one and its help.
+        layout = dialog.content
+        order = [layout.itemAt(i).widget() for i in range(layout.count())]
+        assert order.index(public) == order.index(monthly) + 2
+        assert order[order.index(public) + 1].text() == (
+            col.tr.qt_misc_campaign_public_help()
+        )
+        assert public.text() == col.tr.qt_misc_campaign_public()
+        shown.append(public.isChecked())
+        if click:
+            public.click()
+        next(b for b in dialog.buttons.buttons() if b.text() == button).click()
+
+    try:
+        QTimer.singleShot(0, answer)
+        campaign._invite(mw, campaign.Campaign(REQUEST_URL, None))
+        # Never pre-checked for a donor who has not allowed it.
+        assert shown == [bool(saved)]
+        assert mw.pm.profile.get(campaign.PUBLIC_SHARING) is stored
+        # The choice is already saved when the upload starts.
+        assert stored_at_prepare == (
+            [stored] if button == "Upload my collection" else []
+        )
+    finally:
+        col.close()
+        mw.close()
+
+
+@pytest.mark.parametrize(
+    ("visible", "saved", "checked", "stored"),
+    [
+        (True, True, True, True),
+        (True, True, False, None),
+        (True, None, True, True),
+        (False, True, False, True),
+    ],
+)
+def test_preferences_change_public_sharing_only_for_monthly_donors(
+    visible, saved, checked, stored
+):
+    profile = {campaign.AUTO_UPLOAD: True} if visible else {}
+    if saved:
+        profile[campaign.PUBLIC_SHARING] = True
+    monthly = campaign.QCheckBox()
+    public = campaign.QCheckBox()
+    prefs = SimpleNamespace(
+        prof=profile,
+        mw=SimpleNamespace(col=Mock(get_config=Mock(return_value=None))),
+        form=SimpleNamespace(
+            campaign_monthly=monthly,
+            campaign_public=public,
+            campaign_id_layout=campaign.QVBoxLayout(),
+        ),
+        setup_network=Mock(),
+        update_network=Mock(),
+    )
+
+    Preferences.setup_profile(prefs)
+    assert public.isHidden() is not visible
+    assert public.isChecked() == bool(saved)
+    public.setChecked(checked)
+    Preferences.update_profile(prefs)
+
+    assert profile.get(campaign.PUBLIC_SHARING) is stored
+    # Withdrawing consent leaves the monthly enrollment alone.
+    assert profile.get(campaign.AUTO_UPLOAD) is (True if visible else None)
+
+
 @pytest.fixture
 def scheduled(tmp_path, monkeypatch):
     """A profile enrolled in monthly uploads whose reminder is due."""
@@ -953,8 +1091,10 @@ def scheduled(tmp_path, monkeypatch):
         if not env.defer_export:
             on_success()
 
-    def upload(path, collection_id):
-        env.uploads.append(FakeUpload(path, collection_id, result=env.result))
+    def upload(path, collection_id, public_sharing):
+        env.uploads.append(
+            FakeUpload(path, collection_id, public_sharing, result=env.result)
+        )
         return env.uploads[-1]
 
     monkeypatch.setattr(transfer, "_export", export)
@@ -1119,3 +1259,181 @@ def test_profile_close_stops_a_background_transfer(scheduled):
     assert not transfer.busy() and path.exists()
     exported()
     assert len(scheduled.uploads) == 1 and not path.parent.exists()
+
+
+@pytest.mark.parametrize("saved", [None, True])
+def test_every_upload_sends_the_saved_public_sharing_choice(scheduled, saved):
+    if saved:
+        scheduled.profile[campaign.PUBLIC_SHARING] = True
+    expected = bool(saved)
+
+    # Scheduled upload.
+    campaign.check_campaign(scheduled.mw)
+    # Manual upload, after the stored choice changed in between.
+    transfer.prepare(scheduled.mw, automatic=False)
+    scheduled.profile.pop(campaign.PUBLIC_SHARING, None)
+    transfer.prepare(scheduled.mw, automatic=False)
+
+    assert [u.public_sharing for u in scheduled.uploads] == [expected, expected, False]
+
+
+@pytest.mark.parametrize(("public_sharing", "value"), [(True, "yes"), (False, "no")])
+def test_upload_request_carries_the_public_sharing_header(
+    tmp_path, monkeypatch, public_sharing, value
+):
+    from aqt import donation_upload
+
+    created = {}
+
+    class Upload:
+        def __init__(self, path, broker, headers, limit):
+            created["headers"] = headers
+
+    monkeypatch.setattr(donation_upload, "CampaignUpload", Upload)
+    transfer._upload(tmp_path / "collection.colpkg", "id", public_sharing)
+
+    assert created["headers"]["X-Campaign-Public-Sharing"] == value
+    assert created["headers"]["X-Campaign-Consent-Text"] == "dx-consent-v1"
+
+
+CAMPAIGN_ID = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+
+
+def show_invitation(app, mw, inspect):
+    "Opens the invitation, runs `inspect(dialog)`, then closes with Later."
+
+    def answer():
+        dialog = app.activeModalWidget()
+        inspect(dialog)
+        next(b for b in dialog.buttons.buttons() if b.text() == "Later").click()
+
+    QTimer.singleShot(0, answer)
+    campaign._invite(mw, campaign.Campaign(REQUEST_URL, None))
+
+
+@pytest.fixture
+def invitation_mw(tmp_path, monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication([])
+    mw = QWidget()
+    col = Collection(str(tmp_path / "id.anki2"))
+    mw.col = col
+    mw.pm = SimpleNamespace(profile={}, save=Mock())
+    use_tr(monkeypatch, col)
+    yield app, mw
+    col.close()
+    mw.close()
+
+
+def test_invitation_shows_an_existing_campaign_id_under_the_public_help(invitation_mw):
+    app, mw = invitation_mw
+    mw.col.set_config(campaign.COLLECTION_ID, CAMPAIGN_ID)
+    seen = {}
+
+    def inspect(dialog):
+        layout = dialog.content
+        order = [layout.itemAt(i).widget() for i in range(layout.count())]
+        row = dialog.findChild(QWidget, "campaignId")
+        public = dialog.findChild(campaign.QCheckBox, "campaignPublicSharing")
+        # Directly under the public-sharing checkbox and its help.
+        assert order.index(row) == order.index(public) + 2
+        value = row.findChild(QLabel, "campaignIdValue")
+        seen["text"] = value.text()
+        seen["format"] = value.textFormat()
+        seen["flags"] = value.textInteractionFlags()
+        seen["help"] = row.findChild(QLabel, "campaignIdHelp").text()
+        seen["button"] = row.findChild(QPushButton, "campaignIdCopy").text()
+
+    show_invitation(app, mw, inspect)
+    tr = mw.col.tr
+    assert seen["text"] == tr.qt_misc_campaign_id(id=CAMPAIGN_ID)
+    assert CAMPAIGN_ID in seen["text"]
+    assert seen["format"] == campaign.Qt.TextFormat.PlainText
+    assert (
+        seen["flags"] & campaign.Qt.TextInteractionFlag.TextSelectableByMouse
+    ) == campaign.Qt.TextInteractionFlag.TextSelectableByMouse
+    assert seen["help"] == tr.qt_misc_campaign_id_help()
+    assert seen["button"] == tr.qt_misc_campaign_id_copy()
+
+
+@pytest.mark.parametrize("stored", [None, "", "not-a-uuid", 7])
+def test_invitation_hides_the_campaign_id_without_creating_one(invitation_mw, stored):
+    app, mw = invitation_mw
+    if stored is not None:
+        mw.col.set_config(campaign.COLLECTION_ID, stored)
+    rows = []
+
+    show_invitation(
+        app, mw, lambda dialog: rows.extend(dialog.findChildren(QWidget, "campaignId"))
+    )
+
+    assert rows == []
+    # Showing the dialog must not create or repair the ID.
+    assert mw.col.get_config(campaign.COLLECTION_ID, None) == stored
+
+
+def test_showing_the_campaign_id_leaves_the_collection_unchanged(invitation_mw):
+    app, mw = invitation_mw
+    mw.col.set_config(campaign.COLLECTION_ID, CAMPAIGN_ID)
+    mtime = mw.col.db.scalar("select mod from col")
+    config = mw.col.db.scalar("select count(*) from config")
+
+    show_invitation(app, mw, lambda dialog: None)
+
+    assert mw.col.get_config(campaign.COLLECTION_ID) == CAMPAIGN_ID
+    assert mw.col.db.scalar("select mod from col") == mtime
+    assert mw.col.db.scalar("select count(*) from config") == config
+
+
+def test_copy_button_puts_only_the_campaign_id_on_the_clipboard(invitation_mw):
+    app, mw = invitation_mw
+    mw.col.set_config(campaign.COLLECTION_ID, CAMPAIGN_ID)
+    app.clipboard().setText("before")
+
+    def inspect(dialog):
+        dialog.findChild(QPushButton, "campaignIdCopy").click()
+
+    show_invitation(app, mw, inspect)
+
+    assert app.clipboard().text() == CAMPAIGN_ID
+
+
+@pytest.mark.parametrize(
+    ("monthly", "stored", "shown"),
+    [
+        (True, CAMPAIGN_ID, True),
+        (True, None, False),
+        (False, CAMPAIGN_ID, False),
+    ],
+)
+def test_preferences_show_the_campaign_id_only_for_monthly_donors_with_one(
+    invitation_mw, monthly, stored, shown
+):
+    app, mw = invitation_mw
+    if stored:
+        mw.col.set_config(campaign.COLLECTION_ID, stored)
+    mw.pm.profile[campaign.AUTO_UPLOAD] = monthly or None
+    layout = QVBoxLayout()
+    prefs = SimpleNamespace(
+        prof=mw.pm.profile,
+        mw=mw,
+        form=SimpleNamespace(
+            campaign_monthly=campaign.QCheckBox(),
+            campaign_public=campaign.QCheckBox(),
+            campaign_id_layout=layout,
+        ),
+        setup_network=Mock(),
+        update_network=Mock(),
+    )
+
+    Preferences.setup_profile(prefs)
+
+    assert layout.count() == int(shown)
+    if shown:
+        row = layout.itemAt(0).widget()
+        assert row.findChild(QLabel, "campaignIdValue").text() == (
+            mw.col.tr.qt_misc_campaign_id(id=CAMPAIGN_ID)
+        )
+        row.findChild(QPushButton, "campaignIdCopy").click()
+        assert app.clipboard().text() == CAMPAIGN_ID
+    assert mw.col.get_config(campaign.COLLECTION_ID, None) == stored
