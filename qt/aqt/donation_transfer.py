@@ -22,13 +22,14 @@ from aqt.donation_campaign import (
     AUTO_UPLOAD,
     COLLECTION_ID,
     CONSENT_TEXT_VERSION,
-    PUBLIC_SHARING,
     RELAY_CONSENT,
     REMINDER,
     CampaignDialog,
+    public_sharing_allowed,
     valid_collection_id,
 )
 from aqt.donation_sharing import (
+    LAST_REVIEW,
     SHARED_DECKS,
     SHARING,
     Sharing,
@@ -59,7 +60,6 @@ UPLOAD_BROKER = (
 )
 MAX_DIRECT_BYTES = 150_000_000
 FAILED_UPLOADS = "donationCampaignFailedUploads"
-LAST_REVIEW = "donationCampaignLastReview"
 # Scheduled uploads report a failure only once this many fail in a row.
 FAILURES_BEFORE_NOTICE = 3
 
@@ -283,7 +283,7 @@ class Transfer:
                 self._close()
                 return
         self.upload = _upload(
-            self.path, self.collection_id, profile.get(PUBLIC_SHARING) is True
+            self.path, self.collection_id, public_sharing_allowed(profile)
         )
         if self.dialog is not None:
             self.dialog.show_progress(0)
@@ -309,7 +309,12 @@ class Transfer:
                 profile[RELAY_CONSENT] = True
             if self.automatic or profile.get(REMINDER, 0) is not None:
                 profile[REMINDER] = _next_month()
-            profile[LAST_REVIEW] = self.newest_review
+            # A selection changed during the upload reset the checkpoint.
+            if (
+                profile.get(SHARED_DECKS) == self.deck_ids
+                and profile.get(SHARING) == self.choices
+            ):
+                profile[LAST_REVIEW] = self.newest_review
             profile.pop(FAILED_UPLOADS, None)
             self.mw.pm.save()
             if self.scheduled:
