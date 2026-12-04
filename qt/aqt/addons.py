@@ -348,9 +348,15 @@ class AddonManager:
 
     # in new code, use write_addon_meta() instead
     def writeAddonMeta(self, module: str, meta: dict[str, Any]) -> None:
+        # Written whole to a new file, then swapped in: a crash while writing must not leave a
+        # broken meta.json, which reads as {} and is then saved over with the defaults
         path = self._addonMetaPath(module)
-        with open(path, "w", encoding="utf8") as f:
+        tmp = f"{path}.tmp"
+        with open(tmp, "w", encoding="utf8") as f:
             json.dump(meta, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
 
     def toggleEnabled(self, module: str, enable: bool | None = None) -> None:
         addon = self.addon_meta(module)
