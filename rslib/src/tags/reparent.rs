@@ -39,11 +39,18 @@ impl Collection {
         new_parent: Option<String>,
     ) -> Result<usize> {
         let usn = self.usn()?;
-        let mut matcher = TagMatcher::new(&join_tags(tags_to_reparent))?;
         let old_to_new_names = old_to_new_names(tags_to_reparent, new_parent);
         if old_to_new_names.is_empty() {
             return Ok(0);
         }
+        // match only the tags that move: one that stays where it is has no new name, and its
+        // notes would fail the lookup below
+        let moving: Vec<String> = tags_to_reparent
+            .iter()
+            .filter(|tag| old_to_new_names.contains_key(&UniCase::new(tag.to_string())))
+            .cloned()
+            .collect();
+        let mut matcher = TagMatcher::new(&join_tags(&moving))?;
         let matched_notes = self
             .storage
             .get_note_tags_by_predicate(|tags| matcher.is_match(tags))?;
@@ -263,6 +270,26 @@ mod test {
                 "another",
                 "parent1",
                 "parent2",
+                "parent2::child1",
+                "parent2::grandchild1",
+            ]
+        );
+
+        // a tag already under the new parent, dragged along with one that moves: only the
+        // second moves (the first used to panic)
+        col.reparent_tags(
+            &["parent2::child1".to_string(), "another".to_string()],
+            Some("parent2".to_string()),
+        )?;
+
+        assert_eq!(
+            alltags(&col),
+            &[
+                "ab",
+                "ab::a",
+                "parent1",
+                "parent2",
+                "parent2::another",
                 "parent2::child1",
                 "parent2::grandchild1",
             ]
