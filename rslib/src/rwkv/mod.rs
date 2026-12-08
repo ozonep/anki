@@ -25,6 +25,7 @@ mod session_inputs;
 mod session_inputs_tests;
 pub use answer_time::AnswerTimeHistory;
 pub use answer_time::AnswerTimePrediction;
+pub use answer_time::PushUndo;
 pub use answer_time::ANSWER_TIME_BINS;
 pub use answer_time::ANSWER_TIME_FEATURES;
 pub use answer_time_recal::AnswerTimeRecalibration;
@@ -46,6 +47,12 @@ mod legacy_tests;
 mod long_card_tests;
 #[cfg(test)]
 mod model_size_bench;
+#[cfg(test)]
+#[path = "next_family_parity.rs"]
+mod next_family_parity;
+#[cfg(test)]
+#[path = "next_family_tests.rs"]
+mod next_family_tests;
 #[cfg(all(test, feature = "rwkv-sm40"))]
 #[path = "sm40_tests.rs"]
 mod sm40_tests;

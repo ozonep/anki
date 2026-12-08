@@ -25,6 +25,7 @@ use crate::decks::DeckId;
 use crate::ops::Op;
 use crate::prelude::*;
 use crate::scheduler::fsrs::memory_state::fsrs_memory_state_for_s90;
+use crate::scheduler::fsrs::preset::FsrsPresetCard;
 use crate::scheduler::fsrs::preset::FsrsPresetId;
 use crate::scheduler::timing::SchedTimingToday;
 use crate::search::parse_search;
@@ -35,7 +36,10 @@ use crate::search::SortMode;
 use crate::search::StateKind;
 use crate::storage::RwkvHistoricalReviewRow;
 
+pub(crate) mod answer_time_cache;
 mod history;
+
+pub(crate) use answer_time_cache::RwkvAnswerTimeHistoryCache;
 
 const RWKV_HISTORY_HASH_DOMAIN: &[u8] = b"anki-rwkv-state-cache-history-v1\0";
 
@@ -99,8 +103,18 @@ impl Collection {
             .iter()
             .map(|row| CardId(row.card_id))
             .collect::<HashSet<_>>();
-        let cards = self.all_cards_for_ids(&card_ids.iter().copied().collect::<Vec<_>>(), false)?;
-        let presets_by_card = self.fsrs_presets_for_cards(&cards)?;
+        // Presets only need each card's home deck, which the rows already carry.
+        let mut preset_cards = Vec::with_capacity(card_ids.len());
+        let mut seen_cards = HashSet::with_capacity(card_ids.len());
+        for row in &rows {
+            if seen_cards.insert(row.card_id) {
+                preset_cards.push(FsrsPresetCard {
+                    id: CardId(row.card_id),
+                    home_deck_id: DeckId(row.deck_id),
+                });
+            }
+        }
+        let presets_by_card = self.fsrs_presets_for_preset_cards(&preset_cards)?;
         let stable_preset_ids_by_card = presets_by_card
             .into_iter()
             .map(|(card_id, preset)| {
@@ -118,9 +132,13 @@ impl Collection {
         let decks_by_id = self.storage.get_decks_map()?;
         let configs_by_id = self.storage.get_deck_config_map()?;
 
-        let mut previous_review_id_by_card = HashMap::new();
-        let mut previous_interval_days_by_card = HashMap::new();
-        let mut review_count_by_card = HashMap::new();
+        #[derive(Default)]
+        struct CardReplayState {
+            previous_review_id: Option<i64>,
+            previous_interval_days: i64,
+            review_count: u32,
+        }
+        let mut replay_state_by_card: HashMap<CardId, CardReplayState> = HashMap::new();
         let mut history_hash = rwkv_empty_history_hash();
         let mut last_review_id = 0;
         let expected_prefix_len = input
@@ -138,7 +156,12 @@ impl Collection {
             }
             let card_id = CardId(row.card_id);
             let day_offset = rwkv_historical_day_offset(row.review_id, &timing);
-            let previous_review_id = previous_review_id_by_card.insert(card_id, row.review_id);
+            let card_state = replay_state_by_card.entry(card_id).or_default();
+            let previous_review_id = card_state.previous_review_id.replace(row.review_id);
+            let review_count_so_far = card_state.review_count;
+            let previous_interval_days = card_state.previous_interval_days;
+            card_state.previous_interval_days = row.interval_days;
+            card_state.review_count += 1;
             let (elapsed_days, elapsed_seconds) = if let Some(previous_review_id) =
                 previous_review_id
             {
@@ -161,9 +184,6 @@ impl Collection {
             } else {
                 (-1, -1)
             };
-            let review_count_so_far = *review_count_by_card.get(&card_id).unwrap_or(&0);
-            let previous_interval_days =
-                *previous_interval_days_by_card.get(&card_id).unwrap_or(&0);
             let stable_preset_id = preset_routes
                 .iter()
                 .find(|route| route.matches(card_id, review_count_so_far, previous_interval_days))
@@ -171,8 +191,6 @@ impl Collection {
                 .or_else(|| stable_preset_ids_by_card.get(&card_id).copied())
                 .or_invalid("missing stable RWKV preset id")?;
 
-            previous_interval_days_by_card.insert(card_id, row.interval_days);
-            review_count_by_card.insert(card_id, review_count_so_far + 1);
             last_review_id = last_review_id.max(row.review_id);
             let review = RwkvHistoricalFingerprintReview {
                 row,

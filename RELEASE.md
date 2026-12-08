@@ -34,6 +34,79 @@ repeated here unless they materially affect a fork feature.
 
 ## Unreleased
 
+Changes since the last published release, [build 124](https://github.com/JSchoreels/anki/releases/tag/26.11b1%2Bfsrs7.build.124).
+
+### User facing changes
+
+#### Fixes
+
+- Desktop downloads are smaller, by about 93 MB on macOS: they no longer hold two copies of the RWKV models, or model files the app never reads.
+
+<details>
+<summary><strong>Technical details</strong></summary>
+
+- The `aqt` wheel shipped the models in `aqt/rwkv_inference/`, which the app loads, and again in an unread `_aqt/rwkv_inference/` copy. The copy is gone, and the weights' licence notice now sits in each model folder the app loads from.
+- The wheel also leaves out the files that only tests and tools read: the int8 variants, the PyTorch checkpoint and code, and the JSON descriptions. They stay in the source tree.
+- On macOS (Apple silicon) the DMG goes from 386.5 to 293.8 MB and the installed app from 849 to 750 MB. All 25 bundled models and 6 size pairs load in the built app.
+- Installer builds start from an empty `app_packages`, so rebuilding in an existing `out/` folder no longer keeps files that the new build dropped.
+
+</details>
+
+## 26.11b1+fsrs7.build.124 — 2026-12-08
+
+Changes since the last published release, [build 123](https://github.com/JSchoreels/anki/releases/tag/26.11b1%2Bfsrs7.build.123).
+
+### User facing changes
+
+#### Fixes
+
+- With Card Info open, reviewing no longer pauses for about a quarter of a second on most cards.
+- A card shown again the same day no longer takes a slot from the review limit when **Same-day reviews ignore review limit** is on.
+- The execution log keeps the last 14 days instead of the last few hundred reviews. **Help → Export Execution Log…** and **Post Logs on GitHub Issues…** include the most recent 8 MB.
+- The Anki-RWKV campaign menu moved from the menu bar to **Tools → Anki-RWKV data campaign**, so it no longer reads like a help menu.
+
+<details>
+<summary><strong>Technical details</strong></summary>
+
+- Card Info's RWKV answer-time rows use history features cached in Rust and updated incrementally after an answer, undo or redo: about 9 ms instead of a 280 ms replay of 228,000 reviews while holding the collection. Card Info also no longer reloads the answered card just before the next one.
+- RWKV writes a compact JSON trace of each review cycle (state update, queue refresh steps, Card Info, undo and redo, main-thread stalls) to `logs/rwkv-trace.jsonl`, kept 14 days. A background queue refresh now waits up to 0.25 s for Card Info instead of discarding its scores, which happened on 16% of answers in a measured session.
+- At startup, RWKV validates its saved state against the review history about twice as fast (241 → 134 ms on 228,000 reviews, release build), with an identical history hash. Only cards with new reviews are re-read when checking appended reviews after sync.
+- Downloads are about 30 to 55 MB larger than build 123 because they include six release-candidate RWKV models. These are used only when `ANKI_RWKV_NEXT_FAMILY=1` is set; the default models are unchanged.
+- Updated `serde_json` to 1.0.157, which fixes [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649) (unvalidated JSON) and [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650) (stack overflow on crafted JSON).
+
+</details>
+
+## 26.11b1+fsrs7.build.123 — 2026-12-03
+
+Changes since the last published release, [build 118](https://github.com/JSchoreels/anki/releases/tag/26.11b1%2Bfsrs7.build.118).
+
+### User facing changes
+
+#### Fixes
+
+- JavaScript alerts and confirmation dialogs from shared decks now display HTML as plain text, so embedded links cannot be clicked.
+- RWKV-Instant restores learning and relearning cards whose saved timer is missing. They appear in Stats and Browser searches and return to the reviewer when recall falls to the target.
+- RWKV reviews advance without a progress bar flashing beneath the answer buttons. With **Precompute next card** enabled, the reviewer refreshes the answered card’s score before choosing another card.
+- A mistyped filtered-deck search displays Anki’s search error.
+- When two devices review the same FSRS card, sync reconciles its memory state using the combined history and keeps the newest review’s schedule when needed.
+- The Tiny model displays answer predictions about 11% faster with identical results.
+
+#### New Features
+
+- **Session Preview** shows RWKV and FSRS recall estimates, orders cards using fresh RWKV-Instant scores, and labels due dates that Instant ignores.
+- **Campaign uploads exclude card text and media.** Each upload offers a separate choice to share review history in a public dataset. Monthly donors can change future sharing in Preferences → Syncing and find their campaign ID there to request withdrawal.
+
+<details>
+<summary><strong>Technical details</strong></summary>
+
+- Backported the Qt dialog security fix and updated the core and desktop translations from [Anki 26.09.5](https://github.com/ankitects/anki/releases/tag/26.09.5).
+- The native and Python scoring paths recognize generated steps in the home Review queue. In a reproduction, RWKV Stats counted all 83 affected learning and relearning cards, up from 34. Existing cards recover on update using their stored data.
+- Session Preview continues to show scoring progress. The native feature builder also supports the six session inputs used by compatible model weights.
+- Normal sync replays conflicting FSRS histories after downloading reviews. Cards on RWKV presets keep their synced state.
+- Campaign exports clear note fields, sort data, checksums and card templates, replace note GUIDs, and identify the submitting build. Each upload carries consent version `dx-consent-v4` to the campaign service.
+
+</details>
+
 ## 26.11b1+fsrs7.build.121 — 2026-12-02
 
 Changes since [build 118](https://github.com/JSchoreels/anki/releases/tag/26.11b1%2Bfsrs7.build.118). This release replaces withdrawn builds 119 and 120.
