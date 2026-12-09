@@ -41,6 +41,7 @@ Changes since the last published release, [build 124](https://github.com/JSchore
 #### Fixes
 
 - Desktop downloads are smaller, by about 93 MB on macOS: they no longer hold two copies of the RWKV models, or model files the app never reads.
+- **Reset Card**, and exporting or importing a deck without its scheduling, now also clear the cards' stored FSRS data and leftover learning steps, so the deck starts fresh.
 
 <details>
 <summary><strong>Technical details</strong></summary>
@@ -49,6 +50,7 @@ Changes since the last published release, [build 124](https://github.com/JSchore
 - The wheel also leaves out the files that only tests and tools read: the int8 variants, the PyTorch checkpoint and code, and the JSON descriptions. They stay in the source tree.
 - On macOS (Apple silicon) the DMG goes from 386.5 to 293.8 MB and the installed app from 849 to 750 MB. All 25 bundled models and 6 size pairs load in the built app.
 - Installer builds start from an empty `app_packages`, so rebuilding in an existing `out/` folder no longer keeps files that the new build dropped.
+- `Card::schedule_as_new`, behind Reset Card and the card reset of exports and imports without scheduling, now also clears `desired_retention`, `decay`, `last_review_time` (card data `dr`, `decay`, `lrt`) and `remaining_steps` (`left`). Before, a package exported from studied cards could carry `{"dr":0.9,"decay":0.157,"lrt":…}` and `left=1` on new cards, and an import without learning progress kept them. Flags and custom data are kept. FSRS and RWKV re-derive a missing last review time from the review log, and sync reconciliation still keeps a forgotten card's value.
 
 </details>
 
