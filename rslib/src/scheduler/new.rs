@@ -37,6 +37,11 @@ impl Card {
         }
     }
 
+    /// Make the card new again: clear its schedule, learning steps and FSRS
+    /// state, including the desired retention, decay and last review time
+    /// stored with it. Flags and custom data are kept, and so are the review
+    /// and lapse counts unless `reset_counts` is set.
+    ///
     /// True if the provided position has been used.
     /// (Always true, if restore_position is false.)
     pub(crate) fn schedule_as_new(
@@ -53,12 +58,16 @@ impl Card {
         self.review_step_secs = None;
         self.interval = 0;
         self.ease_factor = 0;
+        self.remaining_steps = 0;
         self.original_position = None;
         if reset_counts {
             self.reps = 0;
             self.lapses = 0;
         }
         self.memory_state = None;
+        self.desired_retention = None;
+        self.decay = None;
+        self.last_review_time = None;
         self.rwkv_history_reset_after = None;
 
         last_position.is_none()
@@ -313,6 +322,7 @@ impl From<NewCardInsertOrder> for NewCardDueOrder {
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::card::FsrsMemoryState;
 
     #[test]
     fn new_order() {
@@ -383,5 +393,76 @@ mod test {
         // complete reset
         card.schedule_as_new(1, true, false);
         assert_eq!((card.due, card.reps, card.lapses), (1, 0, 0));
+    }
+
+    #[test]
+    fn schedule_as_new_clears_review_state_but_keeps_flags_and_custom_data() {
+        let mut card = Card {
+            ctype: CardType::Relearn,
+            queue: CardQueue::Learn,
+            due: 1_796_753_601,
+            interval: 12,
+            ease_factor: 2500,
+            reps: 6,
+            lapses: 1,
+            remaining_steps: 1,
+            flags: 1,
+            original_position: Some(42),
+            memory_state: Some(FsrsMemoryState {
+                stability: 3.0,
+                stability_internal: 3.0,
+                stability_fast: None,
+                difficulty: 5.0,
+            }),
+            desired_retention: Some(0.9),
+            decay: Some(0.157),
+            last_review_time: Some(TimestampSecs(1_796_753_001)),
+            review_step_secs: Some(600),
+            rwkv_history_reset_after: Some(1_796_753_001_000),
+            custom_data: r#"{"k":"v"}"#.to_string(),
+            ..Card::new(NoteId(1), 0, DeckId(1), 0)
+        };
+
+        card.schedule_as_new(99, true, true);
+
+        assert_eq!(
+            (card.ctype, card.queue, card.due),
+            (CardType::New, CardQueue::New, 42)
+        );
+        assert_eq!(
+            (card.interval, card.ease_factor, card.reps, card.lapses),
+            (0, 0, 0, 0)
+        );
+        assert_eq!(card.remaining_steps, 0);
+        assert_eq!(card.memory_state, None);
+        assert_eq!(card.desired_retention, None);
+        assert_eq!(card.decay, None);
+        assert_eq!(card.last_review_time, None);
+        assert_eq!(card.review_step_secs, None);
+        assert_eq!(card.rwkv_history_reset_after, None);
+        assert_eq!(card.flags, 1);
+        assert_eq!(card.custom_data, r#"{"k":"v"}"#);
+    }
+
+    #[test]
+    fn schedule_as_new_clears_leftover_review_state_when_card_is_already_new() {
+        // A studied card that an earlier reset left new, but still holding its
+        // FSRS data and a learning-step count. Exporting or importing without
+        // scheduling resets it again with these arguments.
+        let mut card = Card {
+            remaining_steps: 1,
+            desired_retention: Some(0.9),
+            decay: Some(0.157),
+            last_review_time: Some(TimestampSecs(1_796_753_001)),
+            ..Card::new(NoteId(1), 1, DeckId(1), 15)
+        };
+
+        card.schedule_as_new(99, true, true);
+
+        assert_eq!(card.due, 15, "the card keeps its new-card position");
+        assert_eq!(card.remaining_steps, 0);
+        assert_eq!(card.desired_retention, None);
+        assert_eq!(card.decay, None);
+        assert_eq!(card.last_review_time, None);
     }
 }
