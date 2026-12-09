@@ -1560,8 +1560,8 @@ struct SyncedRevlogInfo {
     /// rating review, when it left the card in (re)learning, or when a later
     /// manual scheduling entry (set due date, forget, reschedule) replaced it.
     review_schedule: Option<ReviewSchedule>,
-    /// The last rating or reset entry is a reset (Forget). A reset keeps the
-    /// card's `last_review_time`, so reconciliation must not clear it.
+    /// The last rating or reset entry is a reset (Forget). Reconciliation then
+    /// keeps the card's `last_review_time` as the winning row has it.
     ends_in_reset: bool,
 }
 
@@ -1597,7 +1597,8 @@ fn synced_revlog_info(revlogs: &[RevlogEntry]) -> HashMap<CardId, SyncedRevlogIn
 }
 
 /// Take `last_review_time` from the merged log, unless the history ends in a
-/// reset: Forget keeps the card's time while [get_last_revlog_info] clears it.
+/// reset. Then the card keeps the winning row's value: Forget clears it, but
+/// rows reset by older builds still hold the time of their last review.
 fn set_reconciled_last_review_time(
     card: &mut Card,
     last_revlog_info: &HashMap<CardId, LastRevlogInfo>,
