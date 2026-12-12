@@ -83,6 +83,34 @@ decisive, both Big models; fix proposed, NOT applied), Tiny ensemble weight 0.72
 - Pending: the Mac Python suites (`just test-py-target qt/tests/test_rwkv_model.py
   qt/tests/test_rwkv_inference_process.py`); release build / tags / HF upload need the user's OK.
 
+## Update 2026-12-10: SM209 Tiny two-head (branch `sm209tth-export`)
+
+- `sm209tth` (six-layer Tiny two-head with session inputs, session-aware teacher and a curve-weighted extra pass,
+  SM207 arm T + SM209 arm X2, seed a) replaces `sm197tth` in the next-family size mapping (D-1209-03 / D-1210-01:
+  instant -0.094%, curve -0.008% on the 732 set vs SM197's path); `sm197tth` stays bundled. Small unchanged.
+- Answer-time head re-fitted (anki-rwkv run SM214, branches `sm214` / `sm214-run`): gate pass, 1.9096 time LogLoss
+  (`sm197tth` 1.9123), recalibration go.
+- Tiny ensemble (`sm209tth`, `sm204tio`): weight 0.66, 732-set go (-0.091% [-0.100, -0.081] vs `sm204tio` alone,
+  723 users; -0.012% vs the old pair at 0.70): `NEXT_TINY_SM209_INSTANT_ENSEMBLE_WEIGHT`. Report section:
+  `docs/rwkv-next-family-2026-12-03.MD`.
+- Pending: the Mac Python suites (`just test-py-target qt/tests/test_rwkv_model.py
+  qt/tests/test_rwkv_inference_process.py`); release build / tags / HF upload need the user's OK.
+
+## Update 2026-12-12: SM217 recall-weighted Tiny pair (branch `sm217-export`)
+
+- `sm217tth` (`sm209tth` + a two-head extra pass with the recall-weighted instant loss `BCE(recall) + K x CE(grade |
+  pass)` at K 0.2, curve weight 2; SM217 arm thk2, seed 2026) replaces `sm209tth`, and `sm217tio` (`sm204tio` + an
+  Instant-Only extra pass with the binary recall loss only, K 0; SM217 arm tk0, seed 2026) replaces `sm204tio`, in
+  the next-family Tiny mapping (SM217 GO seed-checked: pair vs the shipped ensemble -0.0356% [-0.0424, -0.0290] at
+  0.66, 732 set T24); `sm209tth` and `sm204tio` stay bundled. Small unchanged.
+- Answer-time heads re-fitted for both (anki-rwkv run SM219, branches `sm219` / `sm219-run`): gate pass, time LogLoss
+  1.9094 (`sm209tth`'s head 1.9096) and 1.9025 (`sm204tio`'s head 1.9039), recalibration go for both.
+- Tiny ensemble (`sm217tth`, `sm217tio`): weight 0.68, 732-set go (-0.079% [-0.087, -0.071] vs `sm217tio` alone, 723
+  users; -0.036% [-0.043, -0.029] vs the shipped pair at 0.66): `NEXT_TINY_SM217_INSTANT_ENSEMBLE_WEIGHT`. Report
+  section: `docs/rwkv-next-family-2026-12-03.MD`.
+- Pending: the Mac Python suites (`just test-py-target qt/tests/test_rwkv_model.py
+  qt/tests/test_rwkv_inference_process.py`); release build / tags / HF upload need the user's OK.
+
 ## Remaining steps
 
 1. **Ensemble read-out** (after `ENS DONE`; Sonnet medium is enough): read `work/ens/ens-result.json`. `valid` needs
@@ -102,8 +130,10 @@ decisive, both Big models; fix proposed, NOT applied), Tiny ensemble weight 0.72
    - Only then: merge `next-family` into fork `main` (fetch + merge origin/main first; other agents push campaign work
      there), run the Rust lib tests again, push.
 3. **User decisions (not the agent's):** (a) (done 12-04: answer-time heads trained in SM200 and bundled, see the
-   report's "Answer-time heads" section); (b) apply the Big ahead-residual fix (changes the released Big curve too;
-   +0.15% to +0.24% curve LogLoss recovered); (c) release build / tags / GitHub release / HF upload.
+   report's "Answer-time heads" section); (b) (done: Big ahead-residual fix approved 12-09, on fork main
+   `55b007114`; reported by mcgrizzz in anki-rwkv issue #5; SM213: -0.21% curve LogLoss on the 732 set, -0.12% on the
+   decisive users, the app curve now equal to the published one); (c) release build / tags / GitHub release / HF
+   upload.
 
 ## Decisions taken (by the agent)
 
@@ -119,6 +149,10 @@ decisive, both Big models; fix proposed, NOT applied), Tiny ensemble weight 0.72
 1. (answered 12-04: heads trained in SM200, all six pass; bundled on fork main with tests.)
 2. (answered 12-04: Big F6 rows existed in SM198; see COMPARISON.md.)
 3. (12-04: weight refit, 0.72; 732-set go check queued.)
-4. Big ahead residual: measured 12-04 (+0.23% curve LogLoss at F6, 732 set); apply the proposed runtime fix?
+4. (closed 12-10: yes, with a monotone rule from 1 day; done on fork main from branch `big-app-curve` (Rust
+   `predict_curve`) and branch `curve-fix-align` (the PyTorch developer runners); reported by mcgrizzz in
+   [anki-rwkv issue #5](https://github.com/JSchoreels/anki-rwkv/issues/5). SM213 on the benchmark reviews: the app
+   curve was +0.220% / +0.224% above the published Big curve (732 set; SM91s2 / SM187), now +0.011% / +0.012%,
+   statistically zero. See the fork report's ahead-residual section.)
 5. Known live-path drift from SM161 (Learning cards shown on a later day get whole days) still shows in the emulated
    reviewer rule: 4.9% of queries, about +0.01% instant LogLoss.

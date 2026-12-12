@@ -1,7 +1,7 @@
 // Copyright: Anki Software, LLC and contributors
 // License: GNU AGPL, version 3 or later; http://www.gnu.org/licenses/agpl.html
 
-//! The next family (D-1203-03, D-1203-05): six models trained with the six
+//! The next family (D-1203-03, D-1203-05): models trained with the six
 //! session inputs (SM179, 98 inputs). Compiled into both engines; each test
 //! checks the models of its engine's architecture (Big on the big engine,
 //! Small and the six-layer Tiny on the small engine).
@@ -73,7 +73,7 @@ const Q6: (&str, StatePrecision) = (
 );
 const Q8: (&str, StatePrecision) = ("t24", StatePrecision::CompactLowRank(RankSchedule::DEFAULT));
 
-const MODELS: [Model; 8] = [
+const MODELS: [Model; 11] = [
     Model {
         key: "sm187",
         kind: ModelKind::Sm187,
@@ -111,7 +111,8 @@ const MODELS: [Model; 8] = [
         shipped: Q8,
     },
     // The labels-only Instant-Only models (D-1206-01, D-1206-02): the
-    // next family's Tiny and Small Instant-Only models since 2026-12-06.
+    // next family's Tiny (until 2026-12-12) and Small Instant-Only models
+    // since 2026-12-06.
     Model {
         key: "sm204tio",
         kind: ModelKind::Sm204Tio,
@@ -123,6 +124,29 @@ const MODELS: [Model; 8] = [
         kind: ModelKind::Sm205Sio,
         big: false,
         shipped: Q6,
+    },
+    // The SM209 Tiny two-head (D-1209-03, D-1210-01): the next family's Tiny
+    // two-head model from 2026-12-10 to 2026-12-12.
+    Model {
+        key: "sm209tth",
+        kind: ModelKind::Sm209Tth,
+        big: false,
+        shipped: Q8,
+    },
+    // The recall-weighted Tiny pair (SM217 seed 2026, exported by SM219):
+    // the next family's Tiny two-head and Instant-Only models since
+    // 2026-12-12.
+    Model {
+        key: "sm217tth",
+        kind: ModelKind::Sm217Tth,
+        big: false,
+        shipped: Q8,
+    },
+    Model {
+        key: "sm217tio",
+        kind: ModelKind::Sm217Tio,
+        big: false,
+        shipped: Q8,
     },
 ];
 
@@ -140,6 +164,9 @@ fn fixture(key: &str, kind: &str) -> Vec<User> {
         ("sm189tio", "vectors") => include_bytes!("testdata/sm189tio-vectors.json.gz"),
         ("sm204tio", "vectors") => include_bytes!("testdata/sm204tio-vectors.json.gz"),
         ("sm205sio", "vectors") => include_bytes!("testdata/sm205sio-vectors.json.gz"),
+        ("sm209tth", "vectors") => include_bytes!("testdata/sm209tth-vectors.json.gz"),
+        ("sm217tth", "vectors") => include_bytes!("testdata/sm217tth-vectors.json.gz"),
+        ("sm217tio", "vectors") => include_bytes!("testdata/sm217tio-vectors.json.gz"),
         ("sm187", "lowrank") => include_bytes!("testdata/sm187-lowrank-vectors.json.gz"),
         ("sm188", "lowrank") => include_bytes!("testdata/sm188-lowrank-vectors.json.gz"),
         ("sm195th", "lowrank") => include_bytes!("testdata/sm195th-lowrank-vectors.json.gz"),
@@ -148,6 +175,9 @@ fn fixture(key: &str, kind: &str) -> Vec<User> {
         ("sm189tio", "lowrank") => include_bytes!("testdata/sm189tio-lowrank-vectors.json.gz"),
         ("sm204tio", "lowrank") => include_bytes!("testdata/sm204tio-lowrank-vectors.json.gz"),
         ("sm205sio", "lowrank") => include_bytes!("testdata/sm205sio-lowrank-vectors.json.gz"),
+        ("sm209tth", "lowrank") => include_bytes!("testdata/sm209tth-lowrank-vectors.json.gz"),
+        ("sm217tth", "lowrank") => include_bytes!("testdata/sm217tth-lowrank-vectors.json.gz"),
+        ("sm217tio", "lowrank") => include_bytes!("testdata/sm217tio-lowrank-vectors.json.gz"),
         _ => unreachable!(),
     };
     let mut data = Vec::new();
@@ -186,15 +216,19 @@ fn input(row: &Row) -> ReviewInput {
     }
 }
 
-fn outputs(heads: &ReviewHeads, elapsed: f32, sweep: &[f32]) -> Vec<f32> {
+/// Instant recall, the four buttons, then the curve at the row's time and
+/// the sweep times from `curve` (`predict_curve`, or for Big the curve its
+/// fixture holds: `predict_scored_curve` / `predict_base_curve`).
+fn outputs(
+    heads: &ReviewHeads,
+    elapsed: f32,
+    sweep: &[f32],
+    curve: fn(&ReviewCurve, f32) -> f32,
+) -> Vec<f32> {
     let mut out = vec![heads.retrievability.clamp(1e-5, 1.0 - 1e-5)];
     out.extend(heads.button_probabilities);
-    out.push(predict_curve(&heads.curve, elapsed));
-    out.extend(
-        sweep
-            .iter()
-            .map(|&elapsed| predict_curve(&heads.curve, elapsed)),
-    );
+    out.push(curve(&heads.curve, elapsed));
+    out.extend(sweep.iter().map(|&elapsed| curve(&heads.curve, elapsed)));
     out
 }
 
@@ -213,7 +247,7 @@ fn rwkv_next_family_keys_and_packages() {
             kind.instant_only(),
             matches!(
                 model.key,
-                "sm188" | "sm197sio" | "sm189tio" | "sm204tio" | "sm205sio"
+                "sm188" | "sm197sio" | "sm189tio" | "sm204tio" | "sm205sio" | "sm217tio"
             ),
             "{}",
             model.key
@@ -232,11 +266,11 @@ fn rwkv_next_family_keys_and_packages() {
 
 /// The reference's outputs at float32 weights (and int8 weights where the
 /// package has them) from the published 98 inputs, within 1e-5. The Big
-/// fixtures' curve columns come from the NumPy reference, which adds the
-/// big model's "ahead" logit residual that the runtime never uses
-/// (`predict_curve`); for Big only the instant recall and the four buttons
-/// are compared here, and the curve is checked against the scorer in
-/// `rwkv_next_family_state_matches_the_scorer`.
+/// fixtures' curve columns come from the NumPy reference: the residual curve
+/// the scorer reports (`predict_scored_curve`, all seven columns). The app
+/// curve (`predict_curve`) is that curve at or below 1 day, and at most that
+/// curve above it (the monotone rule; the rule itself is checked against
+/// `app_curve.py` by the engine's `big_app_curve_*` tests).
 #[test]
 fn rwkv_next_family_matches_published_vectors() {
     for model in this_engine() {
@@ -248,21 +282,36 @@ fn rwkv_next_family_matches_published_vectors() {
                 continue;
             }
             let loaded = load(model, format);
-            let compared = if model.big { 5 } else { 12 };
+            let curve = if model.big {
+                predict_scored_curve
+            } else {
+                predict_curve
+            };
             let mut maximum = 0.0_f32;
             for user in &vectors {
                 let mut states = ReviewStateMaps::default();
                 for (index, row) in user.rows.iter().enumerate() {
                     let input = input(row);
                     let heads = loaded.review(&row.features, states.state_ref(&input));
-                    let actual = outputs(&heads, row.elapsed, &user.sweep);
+                    let actual = outputs(&heads, row.elapsed, &user.sweep, curve);
+                    if model.big {
+                        let times = std::iter::once(row.elapsed).chain(user.sweep.iter().copied());
+                        for (seconds, &scored) in times.zip(&actual[5..]) {
+                            let app = predict_curve(&heads.curve, seconds);
+                            if seconds <= 86_400.0 {
+                                assert_eq!(app, scored, "{} row {index} t {seconds}", model.key);
+                            } else {
+                                assert!(app <= scored, "{} row {index} t {seconds}", model.key);
+                            }
+                        }
+                    }
                     let expected = if format == "f32" {
                         &row.fp32
                     } else {
                         &row.int8
                     };
                     assert_eq!(actual.len(), expected.len());
-                    for (head, (&a, &b)) in actual.iter().zip(expected).take(compared).enumerate() {
+                    for (head, (&a, &b)) in actual.iter().zip(expected).enumerate() {
                         maximum = maximum.max((a - b).abs());
                         assert!(
                             (a - b).abs() <= 1e-5,
@@ -378,7 +427,14 @@ fn rwkv_next_family_state_matches_the_scorer() {
                 for (index, row) in user.rows.iter().enumerate() {
                     let input = input(row);
                     let heads = loaded.review(&row.features, states.state_ref(&input));
-                    let actual = outputs(&heads, row.elapsed, &user.sweep);
+                    // Big: these scorer rows hold the mixture alone (the Big
+                    // app curve before 2026-12-09)
+                    let curve = if model.big {
+                        predict_base_curve
+                    } else {
+                        predict_curve
+                    };
+                    let actual = outputs(&heads, row.elapsed, &user.sweep, curve);
                     let expected = match label {
                         "fp32" => &row.fp32,
                         "t24" => &row.t24,
@@ -494,6 +550,9 @@ fn answer_time_fixture(key: &str) -> Vec<AnswerTimeUser> {
         "sm189tio" => include_bytes!("testdata/sm189tio-time-vectors.json.gz"),
         "sm204tio" => include_bytes!("testdata/sm204tio-time-vectors.json.gz"),
         "sm205sio" => include_bytes!("testdata/sm205sio-time-vectors.json.gz"),
+        "sm209tth" => include_bytes!("testdata/sm209tth-time-vectors.json.gz"),
+        "sm217tth" => include_bytes!("testdata/sm217tth-time-vectors.json.gz"),
+        "sm217tio" => include_bytes!("testdata/sm217tio-time-vectors.json.gz"),
         _ => unreachable!(),
     };
     let mut data = Vec::new();
@@ -539,7 +598,7 @@ fn rwkv_next_family_answer_time_heads_load_beside_the_weights() {
             let weights = dir.join(format!("weights.{format}.bin"));
             let inputs = answer_time_inputs(load(model, format).layer_plan);
             let expected = match model.key {
-                "sm197tth" | "sm189tio" | "sm204tio" => 346,
+                "sm197tth" | "sm189tio" | "sm204tio" | "sm209tth" | "sm217tth" | "sm217tio" => 346,
                 "sm195th" | "sm197sio" | "sm205sio" => 474,
                 _ => 1306,
             };

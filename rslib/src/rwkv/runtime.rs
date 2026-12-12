@@ -113,6 +113,25 @@ pub enum ModelKind {
     /// only; small plan, instant-only. The next family's Small Instant-Only
     /// model since 2026-12-06 (D-1206-02), in `sm197sio`'s place.
     Sm205Sio,
+    /// Six-layer Tiny two-head with session inputs cooled down with the
+    /// session-aware teacher (the Big two-head with session inputs, SM187;
+    /// SM207 arm T), plus SM197's extra pass with the curve loss weighted 2
+    /// (SM209 arm X2, seed a): six-layer plan. The next family's Tiny
+    /// two-head model since 2026-12-10 (D-1209-03, D-1210-01), in
+    /// `sm197tth`'s place.
+    Sm209Tth,
+    /// `sm209tth` plus one more two-head extra pass (curve loss weighted 2)
+    /// with SM216's recall-weighted instant loss `BCE(recall) + K x CE(grade
+    /// | pass)` at K 0.2 (SM217 arm thk2, seed 2026): six-layer plan. The next
+    /// family's Tiny two-head model since 2026-12-12 (SM217, SM219), in
+    /// `sm209tth`'s place.
+    Sm217Tth,
+    /// `sm204tio` plus one Instant-Only extra pass with the binary recall
+    /// loss only (SM216's recall-weighted loss at K 0; SM217 arm tk0, seed
+    /// 2026): six-layer plan, instant-only. The next family's Tiny
+    /// Instant-Only model since 2026-12-12 (SM217, SM219), in `sm204tio`'s
+    /// place.
+    Sm217Tio,
 }
 
 impl ModelKind {
@@ -145,6 +164,9 @@ impl ModelKind {
             "sm189tio" => Ok(Self::Sm189Tio),
             "sm204tio" => Ok(Self::Sm204Tio),
             "sm205sio" => Ok(Self::Sm205Sio),
+            "sm209tth" => Ok(Self::Sm209Tth),
+            "sm217tth" => Ok(Self::Sm217Tth),
+            "sm217tio" => Ok(Self::Sm217Tio),
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "unknown RWKV model",
@@ -182,6 +204,9 @@ impl ModelKind {
                 | Self::Sm189Tio
                 | Self::Sm204Tio
                 | Self::Sm205Sio
+                | Self::Sm209Tth
+                | Self::Sm217Tth
+                | Self::Sm217Tio
         )
     }
 
@@ -220,7 +245,10 @@ impl ModelKind {
             | Self::Sm197Tth
             | Self::Sm189Tio
             | Self::Sm204Tio
-            | Self::Sm205Sio => true,
+            | Self::Sm205Sio
+            | Self::Sm209Tth
+            | Self::Sm217Tth
+            | Self::Sm217Tio => true,
         }
     }
 
@@ -241,6 +269,7 @@ impl ModelKind {
                 | Self::Sm189Tio
                 | Self::Sm204Tio
                 | Self::Sm205Sio
+                | Self::Sm217Tio
         )
     }
 
@@ -264,9 +293,14 @@ impl ModelKind {
         match self {
             Self::Legacy | Self::Sm99 | Self::Sm187 | Self::Sm188 => None,
             Self::Sm101 | Self::Sm106 | Self::Sm115 => Some([1, 4, 1, 3, 3]),
-            Self::Sm130Th | Self::Sm130Io | Self::Sm197Tth | Self::Sm189Tio | Self::Sm204Tio => {
-                Some([1, 2, 1, 1, 1])
-            }
+            Self::Sm130Th
+            | Self::Sm130Io
+            | Self::Sm197Tth
+            | Self::Sm189Tio
+            | Self::Sm204Tio
+            | Self::Sm209Tth
+            | Self::Sm217Tth
+            | Self::Sm217Tio => Some([1, 2, 1, 1, 1]),
             _ => Some([2, 4, 1, 3, 3]),
         }
     }
@@ -307,6 +341,31 @@ pub(crate) const NEXT_TINY_INSTANT_ENSEMBLE_WEIGHT: f64 = 0.72;
 /// `sm204tio` alone, oracle weight 0.70; go.
 pub(crate) const NEXT_TINY_LO_INSTANT_ENSEMBLE_WEIGHT: f64 = 0.70;
 
+/// The next family's Tiny instant ensemble since 2026-12-10: the weight of
+/// `sm204tio`'s logit beside the instant head of the six-layer Tiny two-head
+/// with the session-aware teacher and the curve-weighted extra pass (SM209
+/// arm X2, `sm209tth`). Fitted as [`NEXT_TINY_LO_INSTANT_ENSEMBLE_WEIGHT`]
+/// (SM160 protocol: grid 0.00..1.00, T24, the same 100 held-out training
+/// users, 4,050,530 reviews): -0.105% instant LogLoss against `sm204tio`
+/// alone on those users. SM160's go check on the 732 set (SM214, 723 users):
+/// -0.091% [-0.100, -0.081] against `sm204tio` alone, oracle weight 0.66; go.
+/// Against the pair it replaces (`sm197tth` + `sm204tio` at 0.70):
+/// -0.012% [-0.016, -0.008].
+pub(crate) const NEXT_TINY_SM209_INSTANT_ENSEMBLE_WEIGHT: f64 = 0.66;
+
+/// The next family's Tiny instant ensemble since 2026-12-12: the weight of
+/// the recall-weighted Tiny Instant-Only model (`sm217tio`, SM217 arm tk0)'s
+/// logit beside the instant head of the recall-weighted Tiny two-head
+/// (`sm217tth`, SM217 arm thk2), both seed 2026. Fitted as
+/// [`NEXT_TINY_SM209_INSTANT_ENSEMBLE_WEIGHT`] (SM160 protocol: grid
+/// 0.00..1.00, T24, the same 100 held-out training users, 4,050,530
+/// reviews): -0.092% instant LogLoss against `sm217tio` alone on those
+/// users. SM160's go check on the 732 set (SM219, 723 users): -0.079%
+/// [-0.087, -0.071] against `sm217tio` alone, oracle weight 0.68; go.
+/// Against the pair it replaces (`sm209tth` + `sm204tio` at 0.66): -0.036%
+/// [-0.043, -0.029].
+pub(crate) const NEXT_TINY_SM217_INSTANT_ENSEMBLE_WEIGHT: f64 = 0.68;
+
 /// Probabilities are clipped to `[ENSEMBLE_CLIP, 1 - ENSEMBLE_CLIP]` before
 /// the logit, as in the ensemble test (SM160, `sm160_report.py`).
 const ENSEMBLE_CLIP: f64 = 1e-7;
@@ -314,15 +373,18 @@ const ENSEMBLE_CLIP: f64 = 1e-7;
 /// The weight of the Instant-Only model's logit in a pair's instant
 /// prediction, per size: only the Tiny pair (the six-layer Tiny two-head and
 /// Instant-Only models (SM130)) has one (SM170), and the next family's Tiny
-/// pair (`sm197tth` + `sm189tio`) its own refit, and so does the pair with
-/// its labels-only Instant-Only model (`sm197tth` + `sm204tio`). Big and
-/// Small show their Instant-Only model alone: their ensembles gained less
-/// than 0.05% (SM160).
+/// pair (`sm197tth` + `sm189tio`) its own refit, and so do the pair with
+/// its labels-only Instant-Only model (`sm197tth` + `sm204tio`), the pair
+/// with the SM209 Tiny two-head (`sm209tth` + `sm204tio`) and the
+/// recall-weighted pair (`sm217tth` + `sm217tio`). Big and Small show their
+/// Instant-Only model alone: their ensembles gained less than 0.05% (SM160).
 pub(crate) fn instant_ensemble_weight(release: ModelKind, instant: ModelKind) -> Option<f64> {
     match (release, instant) {
         (ModelKind::Sm130Th, ModelKind::Sm130Io) => Some(TINY_INSTANT_ENSEMBLE_WEIGHT),
         (ModelKind::Sm197Tth, ModelKind::Sm189Tio) => Some(NEXT_TINY_INSTANT_ENSEMBLE_WEIGHT),
         (ModelKind::Sm197Tth, ModelKind::Sm204Tio) => Some(NEXT_TINY_LO_INSTANT_ENSEMBLE_WEIGHT),
+        (ModelKind::Sm209Tth, ModelKind::Sm204Tio) => Some(NEXT_TINY_SM209_INSTANT_ENSEMBLE_WEIGHT),
+        (ModelKind::Sm217Tth, ModelKind::Sm217Tio) => Some(NEXT_TINY_SM217_INSTANT_ENSEMBLE_WEIGHT),
         _ => None,
     }
 }
@@ -1691,6 +1753,9 @@ mod tests {
             ModelKind::Sm189Tio => "../qt/aqt/rwkv_inference/sm189tio/weights.f32.bin",
             ModelKind::Sm204Tio => "../qt/aqt/rwkv_inference/sm204tio/weights.f32.bin",
             ModelKind::Sm205Sio => "../qt/aqt/rwkv_inference/sm205sio/weights.f32.bin",
+            ModelKind::Sm209Tth => "../qt/aqt/rwkv_inference/sm209tth/weights.f32.bin",
+            ModelKind::Sm217Tth => "../qt/aqt/rwkv_inference/sm217tth/weights.f32.bin",
+            ModelKind::Sm217Tio => "../qt/aqt/rwkv_inference/sm217tio/weights.f32.bin",
         });
         RwkvRuntime::load_with_precision(path, 0.9, 36_500, precision, model).unwrap()
     }
@@ -2014,6 +2079,8 @@ mod tests {
             (ModelKind::Sm187, "sm187/weights.f32.bin", true),
             (ModelKind::Sm195Th, "sm195th/weights.f32.bin", true),
             (ModelKind::Sm197Tth, "sm197tth/weights.f32.bin", true),
+            (ModelKind::Sm209Tth, "sm209tth/weights.f32.bin", true),
+            (ModelKind::Sm217Tth, "sm217tth/weights.f32.bin", true),
         ] {
             check_answer_time_head_is_optional(model, file, same_day);
         }
@@ -2028,6 +2095,7 @@ mod tests {
                 ModelKind::Sm189Tio,
                 ModelKind::Sm205Sio,
                 ModelKind::Sm204Tio,
+                ModelKind::Sm217Tio,
             ] {
                 assert!(
                     load(model, StatePrecision::F32).has_answer_time_head(),
@@ -3593,13 +3661,26 @@ mod tests {
     }
 
     /// The next family's Tiny pairs have their own ensemble weights (0.72
-    /// with `sm189tio`, 0.70 with the labels-only `sm204tio`, each refit on
-    /// the SM160 training users); the other next-family pairs, mixed pairs
-    /// across families and the old weight's pair keep their own values.
+    /// for `sm197tth` with `sm189tio`, 0.70 for `sm197tth` with the
+    /// labels-only `sm204tio`, 0.66 for the SM209 two-head `sm209tth` with
+    /// `sm204tio`, 0.68 for the recall-weighted pair `sm217tth` with
+    /// `sm217tio`, each refit on the SM160 training users); the other
+    /// next-family pairs, mixed pairs across families and the old weight's
+    /// pair keep their own values.
     #[test]
     fn rwkv_next_tiny_instant_ensemble_weight() {
         assert_eq!(NEXT_TINY_INSTANT_ENSEMBLE_WEIGHT, 0.72);
         assert_eq!(NEXT_TINY_LO_INSTANT_ENSEMBLE_WEIGHT, 0.70);
+        assert_eq!(NEXT_TINY_SM209_INSTANT_ENSEMBLE_WEIGHT, 0.66);
+        assert_eq!(NEXT_TINY_SM217_INSTANT_ENSEMBLE_WEIGHT, 0.68);
+        assert_eq!(
+            instant_ensemble_weight(ModelKind::Sm217Tth, ModelKind::Sm217Tio),
+            Some(0.68)
+        );
+        assert_eq!(
+            instant_ensemble_weight(ModelKind::Sm209Tth, ModelKind::Sm204Tio),
+            Some(0.66)
+        );
         assert_eq!(
             instant_ensemble_weight(ModelKind::Sm197Tth, ModelKind::Sm189Tio),
             Some(0.72)
@@ -3621,6 +3702,13 @@ mod tests {
             (ModelKind::Sm204Tio, ModelKind::Sm197Tth),
             (ModelKind::Sm195Th, ModelKind::Sm205Sio),
             (ModelKind::Sm130Th, ModelKind::Sm204Tio),
+            (ModelKind::Sm209Tth, ModelKind::Sm189Tio),
+            (ModelKind::Sm209Tth, ModelKind::Sm130Io),
+            (ModelKind::Sm204Tio, ModelKind::Sm209Tth),
+            (ModelKind::Sm217Tth, ModelKind::Sm204Tio),
+            (ModelKind::Sm209Tth, ModelKind::Sm217Tio),
+            (ModelKind::Sm217Tio, ModelKind::Sm217Tth),
+            (ModelKind::Sm217Tth, ModelKind::Sm189Tio),
         ] {
             assert_eq!(instant_ensemble_weight(release, instant), None);
         }
@@ -3693,10 +3781,20 @@ mod tests {
         );
         assert_eq!(tiny.instant_ensemble_weight(), Some(0.69));
         let next_tiny = family_pair(
+            (ModelKind::Sm217Tth, "sm217tth"),
+            (ModelKind::Sm217Tio, "sm217tio"),
+        );
+        assert_eq!(next_tiny.instant_ensemble_weight(), Some(0.68));
+        let previous_next_tiny = family_pair(
+            (ModelKind::Sm209Tth, "sm209tth"),
+            (ModelKind::Sm204Tio, "sm204tio"),
+        );
+        assert_eq!(previous_next_tiny.instant_ensemble_weight(), Some(0.66));
+        let older_next_tiny = family_pair(
             (ModelKind::Sm197Tth, "sm197tth"),
             (ModelKind::Sm204Tio, "sm204tio"),
         );
-        assert_eq!(next_tiny.instant_ensemble_weight(), Some(0.70));
+        assert_eq!(older_next_tiny.instant_ensemble_weight(), Some(0.70));
         let next_small = family_pair(
             (ModelKind::Sm195Th, "sm195th"),
             (ModelKind::Sm205Sio, "sm205sio"),
