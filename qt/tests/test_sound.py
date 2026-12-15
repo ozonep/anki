@@ -18,6 +18,7 @@ from unittest.mock import MagicMock
 import pytest
 
 import aqt
+import aqt.mpv
 import aqt.sound
 from anki.sound import SoundOrVideoTag
 from anki.utils import is_lin, is_mac, is_win
@@ -403,3 +404,46 @@ def test_previous_profile_completion_cannot_interrupt_new_audio() -> None:
     finish_previous()
     assert audio.current_player is second
     assert audio.current_caller == "new caller"
+
+
+def test_closed_mpv_breaks_callback_cycle_without_gc(silent_mpv, tmp_path) -> None:
+    taskman = SimpleNamespace(
+        run_in_background=lambda task, *args, **kwargs: task(),
+        run_on_main=lambda fn: None,
+    )
+    manager = MpvManager(str(tmp_path), str(tmp_path), taskman=taskman)
+    player = weakref.ref(manager)
+    try:
+        assert manager._callbacks
+    finally:
+        manager.shutdown()
+
+    assert not manager.is_running()
+    assert manager._sock is None
+    assert manager._sock_filename is None
+
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        del manager
+        assert player() is None
+    finally:
+        if gc_was_enabled:
+            gc.enable()
+
+
+def test_mpv_stop_socket_is_idempotent(tmp_path: Path) -> None:
+    player = aqt.mpv.MPVBase.__new__(aqt.mpv.MPVBase)
+    sock = MagicMock()
+    sock_path = tmp_path / "mpv.sock"
+    sock_path.write_text("")
+    player._sock = sock
+    player._sock_filename = str(sock_path)
+
+    player._stop_socket()
+    player._stop_socket()
+
+    sock.close.assert_called_once()
+    assert not sock_path.exists()
+    assert player._sock is None
+    assert player._sock_filename is None

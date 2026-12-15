@@ -236,13 +236,20 @@ class MPVBase:
 
     def _stop_socket(self):
         """Clean up the socket."""
-        if hasattr(self, "_sock"):
-            self._sock.close()
-        if hasattr(self, "_sock_filename"):
+        sock = getattr(self, "_sock", None)
+        if sock is not None:
             try:
-                os.remove(self._sock_filename)
+                sock.close()
+            finally:
+                self._sock = None
+        sock_filename = getattr(self, "_sock_filename", None)
+        if sock_filename is not None:
+            try:
+                os.remove(sock_filename)
             except OSError:
                 pass
+            finally:
+                self._sock_filename = None
 
     def _prepare_thread(self):
         """Set up the queues for the communication threads."""
@@ -264,7 +271,7 @@ class MPVBase:
         """Stop the communication threads."""
         if hasattr(self, "_stop_event"):
             self._stop_event.set()
-        if hasattr(self, "_thread"):
+        if hasattr(self, "_thread") and self._thread.is_alive():
             self._thread.join()
 
     def _reader(self):
@@ -441,7 +448,7 @@ class MPVBase:
     #
     def is_running(self):
         """Return True if the mpv process is still active."""
-        return self._proc.poll() is None
+        return getattr(self, "_proc", None) is not None and self._proc.poll() is None
 
     def ensure_running(self):
         if not self.is_running():
@@ -519,6 +526,12 @@ class MPV(MPVBase):
             self._event_thread.join()
         with self._registration_lock:
             super().close()
+            # Drop bound method references so a closed player can be reclaimed
+            # immediately without waiting for cyclic GC.
+            if hasattr(self, "_callbacks"):
+                self._callbacks.clear()
+            if hasattr(self, "_property_serials"):
+                self._property_serials.clear()
 
     def _register_callbacks(self):
         self._callbacks = {}
