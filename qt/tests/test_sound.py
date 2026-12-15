@@ -3,10 +3,12 @@
 
 from __future__ import annotations
 
+import gc
 import shutil
 import subprocess
 import threading
 import wave
+import weakref
 from collections.abc import Callable
 from pathlib import Path
 from queue import Queue
@@ -16,6 +18,7 @@ from unittest.mock import MagicMock
 import pytest
 
 import aqt
+import aqt.mpv
 import aqt.sound
 from anki.sound import SoundOrVideoTag
 from anki.utils import is_lin, is_mac, is_win
@@ -365,3 +368,113 @@ def test_previous_profile_completion_cannot_interrupt_new_audio() -> None:
     finish_previous()
     assert audio.current_player is second
     assert audio.current_caller == "new caller"
+
+
+class _FakeMPVProcess:
+    def __init__(self, *, running: bool = True) -> None:
+        self.running = running
+        self.terminate_calls = 0
+        self.wait_calls = 0
+
+    def poll(self) -> int | None:
+        return None if self.running else 0
+
+    def terminate(self) -> None:
+        self.terminate_calls += 1
+        self.running = False
+
+    def wait(self) -> int:
+        self.wait_calls += 1
+        return 0
+
+
+class _FakeMPVSocket:
+    def __init__(self) -> None:
+        self.close_calls = 0
+
+    def close(self) -> None:
+        self.close_calls += 1
+
+
+class _FakeMPV(aqt.mpv.MPV):
+    def __init__(self, proc: _FakeMPVProcess, sock: _FakeMPVSocket) -> None:
+        self._closing = threading.Event()
+        self._registration_lock = threading.RLock()
+        self._event_queue: Queue[object] = Queue()
+        self._stop_event = threading.Event()
+        self._thread = threading.Thread(target=lambda: None)
+        self._thread.start()
+        self._thread.join()
+        self._event_thread = threading.Thread(target=lambda: None)
+        self._event_thread.start()
+        self._event_thread.join()
+        self._proc = proc
+        self._sock = sock
+        self._callbacks = {"property-idle-active": [self._on_idle]}
+        self._property_serials = {("idle-active", self._on_idle): 0}
+        self._callbacks_initialized = True
+
+    def _send_request(self, message, timeout=None, _retry=1):
+        return None
+
+    def _on_idle(self, _value: object) -> None:
+        return None
+
+
+def test_mpv_close_breaks_callback_cycle_and_skips_finalizer_wait() -> None:
+    proc = _FakeMPVProcess(running=True)
+    sock = _FakeMPVSocket()
+    player = _FakeMPV(proc, sock)
+    ref = weakref.ref(player)
+
+    player.close()
+
+    assert not player.is_running()
+    assert proc.terminate_calls == 1
+    assert proc.wait_calls == 1
+    assert sock.close_calls == 1
+
+    # Explicit __del__ (as during interpreter shutdown) must not wait again.
+    player.__del__()
+    assert proc.terminate_calls == 1
+    assert proc.wait_calls == 1
+    assert sock.close_calls == 1
+
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        del player
+        assert ref() is None
+    finally:
+        if gc_was_enabled:
+            gc.enable()
+
+    assert proc.terminate_calls == 1
+    assert proc.wait_calls == 1
+    assert sock.close_calls == 1
+
+
+def test_mpv_stop_process_skips_wait_when_process_already_exited() -> None:
+    proc = _FakeMPVProcess(running=False)
+    sock = _FakeMPVSocket()
+    player = _FakeMPV(proc, sock)
+
+    player._stop_process()
+    player.__del__()
+
+    assert not player.is_running()
+    assert proc.terminate_calls == 0
+    assert proc.wait_calls == 0
+
+
+def test_mpv_finalizer_stops_unclosed_process() -> None:
+    proc = _FakeMPVProcess(running=True)
+    sock = _FakeMPVSocket()
+    player = _FakeMPV(proc, sock)
+
+    player.__del__()
+
+    assert not player.is_running()
+    assert proc.terminate_calls == 1
+    assert proc.wait_calls == 1
+    assert sock.close_calls == 1
