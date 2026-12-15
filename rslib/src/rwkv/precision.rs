@@ -253,7 +253,7 @@ impl StatePrecision {
         }
         debug_assert!(
             !self.is_lowrank(),
-            "low-rank writes use round_written_matrix"
+            "low-rank writes use round_written_matrices"
         );
         let packed = packed.get_or_insert_with(|| PackedMatrix {
             precision: self,
@@ -265,40 +265,8 @@ impl StatePrecision {
         decode_matrix(self, &packed.bytes, values);
     }
 
-    /// Rounds a layer's matrix after a write exactly as storing and reloading
-    /// it would. `packed` holds the previous write's bytes on entry (low-rank
-    /// only: its factors are the basis of the solve) and this write's bytes
-    /// on return; `previous` is the matrix before the write and `v` the
-    /// write's value vector.
-    pub(super) fn round_written_matrix(
-        self,
-        values: &mut [f32],
-        packed: &mut Option<PackedMatrix>,
-        previous: &[f32],
-        v: &[f32],
-    ) {
-        let Some((schedule, factors)) = self.lowrank() else {
-            self.round_matrix(values, packed);
-            return;
-        };
-        let mut bytes = Vec::with_capacity(lowrank::block_len(4, factors));
-        lowrank::encode_layer(
-            values,
-            lowrank_previous(packed.as_ref(), previous),
-            v,
-            schedule,
-            factors,
-            &mut bytes,
-        );
-        *packed = Some(PackedMatrix {
-            precision: self,
-            bytes,
-        });
-    }
-
-    /// `round_written_matrix` on independent writes (one layer of several
-    /// cards): the low-rank solves run batched (`lowrank::encode_layers`),
-    /// with exactly the bytes and matrices of one write at a time.
+    /// Store each layer write at its configured precision. Independent writes
+    /// can share a low-rank solve with exactly the bytes of one at a time.
     pub(super) fn round_written_matrices(self, writes: &mut [WrittenMatrix<'_>]) {
         let Some((schedule, factors)) = self.lowrank() else {
             for write in writes {
@@ -306,20 +274,27 @@ impl StatePrecision {
             }
             return;
         };
-        let mut blocks: Vec<Vec<u8>> = writes
-            .iter()
-            .map(|_| Vec::with_capacity(lowrank::block_len(4, factors)))
-            .collect();
+        if let [write] = writes {
+            let mut bytes = Vec::new();
+            lowrank::encode_layers::<HEADS>(
+                &mut [write.layer_write(&mut bytes)],
+                schedule,
+                factors,
+            );
+            if write.pack {
+                *write.packed = Some(PackedMatrix {
+                    precision: self,
+                    bytes,
+                });
+            }
+            return;
+        }
+        let mut blocks: Vec<Vec<u8>> = writes.iter().map(|_| Vec::new()).collect();
         {
             let mut layer_writes: Vec<lowrank::LayerWrite<'_>> = writes
                 .iter_mut()
                 .zip(&mut blocks)
-                .map(|(write, out)| lowrank::LayerWrite {
-                    matrix: &mut *write.values,
-                    previous: lowrank_previous(write.packed.as_ref(), write.previous),
-                    v: write.v,
-                    out,
-                })
+                .map(|(write, out)| write.layer_write(out))
                 .collect();
             if lowrank::batch_writes() > 1 {
                 lowrank::encode_layers::<{ lowrank::REPLAY_BATCH_LANES }>(
@@ -332,10 +307,12 @@ impl StatePrecision {
             }
         }
         for (write, bytes) in writes.iter_mut().zip(blocks) {
-            *write.packed = Some(PackedMatrix {
-                precision: self,
-                bytes,
-            });
+            if write.pack {
+                *write.packed = Some(PackedMatrix {
+                    precision: self,
+                    bytes,
+                });
+            }
         }
     }
 
@@ -361,6 +338,14 @@ impl StatePrecision {
 }
 
 impl ModuleState {
+    /// Validate every packed layer before a bulk replay mutates any state.
+    pub(super) fn validate_for_replay(&self) -> io::Result<()> {
+        if let Some(bytes) = &self.packed {
+            read_layers(bytes, LayerRead::Validate)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn try_decoded(&self) -> io::Result<Cow<'_, Self>> {
         match &self.packed {
             Some(bytes) => decode(bytes).map(Cow::Owned),
@@ -388,22 +373,62 @@ impl ModuleState {
         }
     }
 
+    /// Bulk replay has checked every input with validate_for_replay before
+    /// taking any states. Keep low-rank matrices packed between sweeps.
+    pub(super) fn into_replay_layers(
+        self,
+        precision: StatePrecision,
+    ) -> io::Result<Vec<LayerState>> {
+        if precision.is_lowrank() {
+            if let Some(bytes) = &self.packed {
+                return read_layers(bytes, LayerRead::ValidatedReplay);
+            }
+        }
+        Ok(self.try_into_decoded()?.layers)
+    }
+
     pub(super) fn compact(self, precision: StatePrecision) -> Self {
         if precision == StatePrecision::F32 {
             return self;
         }
-        let mut bytes = Vec::new();
+        // Replay already knows the packed block lengths. Reserve the complete
+        // state once so the resident cache does not retain geometric slack.
+        let shift_bytes = if precision.is_compact() {
+            2 + D_MODEL
+        } else {
+            2 * D_MODEL
+        };
+        let mut size = MAGIC.len() + 1 + 4;
+        for layer in &self.layers {
+            size += 3 * 4; // Two shift lengths and the matrix element count.
+            if let Some(time) = &layer.time {
+                size += shift_bytes;
+                if let Some(packed) = &time.packed_matrix {
+                    size += packed.bytes.len();
+                }
+            }
+            if layer.channel_shift.is_some() {
+                size += shift_bytes;
+            }
+        }
+        let mut bytes = Vec::with_capacity(size);
         bytes.extend_from_slice(MAGIC);
         bytes.push(precision.code());
         super::write_u32(&mut bytes, self.layers.len() as u32);
         for layer in self.layers {
             if let Some(time) = layer.time {
                 write_shift(precision, &mut bytes, &time.x_shift);
-                super::write_u32(&mut bytes, time.matrix.len() as u32);
-                if let Some(packed) = time
+                let packed = time
                     .packed_matrix
-                    .filter(|packed| packed.precision.same_layout(precision))
-                {
+                    .filter(|packed| packed.precision.same_layout(precision));
+                // A finished replay sweep has returned its dense buffer.
+                let count = if packed.is_some() && time.matrix.is_empty() {
+                    HEADS * HEAD_SIZE * HEAD_SIZE
+                } else {
+                    time.matrix.len()
+                };
+                super::write_u32(&mut bytes, count as u32);
+                if let Some(packed) = packed {
                     bytes.extend(packed.bytes);
                 } else if let Some((schedule, factors)) = precision.lowrank() {
                     // A matrix without factors of this width (never written
@@ -530,6 +555,20 @@ fn row_scale(precision: StatePrecision, row: &[u8]) -> f32 {
 }
 
 pub(super) fn decode(bytes: &[u8]) -> io::Result<ModuleState> {
+    Ok(ModuleState {
+        layers: read_layers(bytes, LayerRead::Decode)?,
+        packed: None,
+    })
+}
+
+#[derive(PartialEq)]
+enum LayerRead {
+    Validate,
+    Decode,
+    ValidatedReplay,
+}
+
+fn read_layers(bytes: &[u8], mode: LayerRead) -> io::Result<Vec<LayerState>> {
     let mut cursor = Cursor::new(bytes);
     cursor.expect_magic(MAGIC)?;
     let precision = StatePrecision::from_code(cursor.u8()?)?;
@@ -538,7 +577,10 @@ pub(super) fn decode(bytes: &[u8]) -> io::Result<ModuleState> {
         return Err(invalid_state());
     }
     let scale_bytes = precision.scale_bytes();
-    let mut layers = Vec::with_capacity(count);
+    let mut layers = Vec::new();
+    if mode != LayerRead::Validate {
+        layers.reserve(count);
+    }
     for _ in 0..count {
         let x_shift = read_shift(precision, &mut cursor)?;
         let matrix_count = cursor.u32()? as usize;
@@ -546,33 +588,46 @@ pub(super) fn decode(bytes: &[u8]) -> io::Result<ModuleState> {
             return Err(invalid_state());
         }
         if let Some((_, factors)) = precision.lowrank() {
-            let time = if matrix_count == 0 {
+            let block = if matrix_count == 0 {
                 None
             } else {
-                let head = cursor.bytes(2)?;
-                let rank = head[1] as usize;
+                let start = cursor.offset;
+                let rank = cursor.bytes(2)?[1] as usize;
                 if rank > lowrank::MAX_RANK.min(HEAD_SIZE) {
                     return Err(invalid_state());
                 }
-                let len = lowrank::block_len(rank, factors);
-                let rest = cursor.bytes(len - 2)?;
-                let mut block = Vec::with_capacity(len);
-                block.extend_from_slice(head);
-                block.extend_from_slice(rest);
-                let mut matrix = vec![0.0; matrix_count];
-                lowrank::decode_block(&block, factors, &mut matrix)?;
-                Some((matrix, block))
+                cursor.bytes(lowrank::block_len(rank, factors) - 2)?;
+                Some(&bytes[start..cursor.offset])
             };
             let channel_shift = read_shift(precision, &mut cursor)?;
-            if x_shift.is_empty() != time.is_none() {
+            if x_shift.is_empty() != block.is_none() {
                 return Err(invalid_state());
             }
-            layers.push(LayerState {
-                time: time.map(|(matrix, bytes)| TimeState {
+            if mode == LayerRead::Validate {
+                if let Some(block) = block {
+                    lowrank::validate_block(block, factors)?;
+                }
+                continue;
+            }
+            let time = if let Some(block) = block {
+                let mut matrix = Vec::new();
+                if mode == LayerRead::Decode {
+                    matrix.resize(matrix_count, 0.0);
+                    lowrank::decode_block(block, factors, &mut matrix)?;
+                }
+                Some(TimeState {
                     x_shift,
                     matrix,
-                    packed_matrix: Some(PackedMatrix { precision, bytes }),
-                }),
+                    packed_matrix: Some(PackedMatrix {
+                        precision,
+                        bytes: block.to_vec(),
+                    }),
+                })
+            } else {
+                None
+            };
+            layers.push(LayerState {
+                time,
                 channel_shift: (!channel_shift.is_empty()).then_some(channel_shift),
             });
             continue;
@@ -623,16 +678,15 @@ pub(super) fn decode(bytes: &[u8]) -> io::Result<ModuleState> {
                 }),
             })
         };
-        layers.push(LayerState {
-            time,
-            channel_shift: (!channel_shift.is_empty()).then_some(channel_shift),
-        });
+        if mode != LayerRead::Validate {
+            layers.push(LayerState {
+                time,
+                channel_shift: (!channel_shift.is_empty()).then_some(channel_shift),
+            });
+        }
     }
     cursor.expect_end()?;
-    Ok(ModuleState {
-        layers,
-        packed: None,
-    })
+    Ok(layers)
 }
 
 /// Kept only while bulk replay holds a decoded layer, so its final packed
@@ -643,13 +697,35 @@ pub(super) struct PackedMatrix {
     bytes: Vec<u8>,
 }
 
-/// One write of `round_written_matrices`: the arguments of
-/// `round_written_matrix`.
+impl PackedMatrix {
+    pub(super) fn restore_for_replay(&self, matrix: &mut [f32]) {
+        let (_, factors) = self.precision.lowrank().expect("deferred low-rank matrix");
+        lowrank::reconstruct_validated(&self.bytes, factors, matrix);
+    }
+}
+
+/// `packed` supplies the previous factors and receives this write's bytes.
 pub(super) struct WrittenMatrix<'a> {
     pub(super) values: &'a mut [f32],
     pub(super) packed: &'a mut Option<PackedMatrix>,
     pub(super) previous: &'a [f32],
+    pub(super) factors: Option<&'a mut lowrank::ReplayFactors>,
+    pub(super) pack: bool,
     pub(super) v: &'a [f32],
+    pub(super) reconstruct: bool,
+}
+
+impl WrittenMatrix<'_> {
+    fn layer_write<'a>(&'a mut self, out: &'a mut Vec<u8>) -> lowrank::LayerWrite<'a> {
+        lowrank::LayerWrite {
+            matrix: self.values,
+            previous: lowrank_previous(self.packed.as_ref(), self.previous),
+            replay: self.factors.as_deref_mut(),
+            v: self.v,
+            out: self.pack.then_some(out),
+            reconstruct: self.reconstruct,
+        }
+    }
 }
 
 fn encode_matrix(precision: StatePrecision, values: &[f32], out: &mut Vec<u8>) {
@@ -742,6 +818,39 @@ mod tests {
                 packed_matrix: None,
             }),
             channel_shift: Some(vec![value; D_MODEL]),
+        }
+    }
+
+    #[test]
+    fn rwkv_state_precision_replay_restores_packed_layers_into_reused_storage() {
+        for precision in [
+            StatePrecision::LowRankInt6(RankSchedule::DEFAULT),
+            StatePrecision::LowRankInt8(RankSchedule::DEFAULT),
+        ] {
+            let state = ModuleState {
+                layers: vec![test_layer(0.25), test_layer(0.0)],
+                packed: None,
+            }
+            .compact(precision);
+            state.validate_for_replay().unwrap();
+            let decoded = state.try_decoded().unwrap();
+            let layers = state.clone().into_replay_layers(precision).unwrap();
+            let mut buffer = vec![f32::NAN; HEADS * HEAD_SIZE * HEAD_SIZE];
+            for (layer, expected) in layers.iter().zip(&decoded.layers) {
+                let time = layer.time.as_ref().unwrap();
+                assert_eq!(time.matrix.capacity(), 0);
+                time.packed_matrix
+                    .as_ref()
+                    .unwrap()
+                    .restore_for_replay(&mut buffer);
+                assert_eq!(buffer, expected.time.as_ref().unwrap().matrix);
+            }
+            let repacked = ModuleState {
+                layers,
+                packed: None,
+            }
+            .compact(precision);
+            assert_eq!(repacked.packed, state.packed);
         }
     }
 

@@ -657,6 +657,34 @@ def test_profile_close_sync_skips_rwkv_post_sync_refresh() -> None:
     assert calls == [("sync", False), "unload collection", "done"]
 
 
+def test_switch_or_restore_waits_before_sync_and_before_close() -> None:
+    mw, calls, progress = setup_mw()
+    mw.closeAllWindows = lambda callback: callback()
+    mw.setEnabled = lambda enabled: None
+
+    def sync(callback, **kwargs):
+        calls.append("sync")
+        mw._background_op_count = 1
+        callback(False)
+
+    mw.maybe_auto_sync_on_open_close = sync
+    mw.media_syncer = SimpleNamespace(
+        show_diag_until_finished=lambda callback: callback()
+    )
+    mw._unloadCollection = lambda: calls.append("close")
+    mw._background_op_count = 1
+    mw.unloadCollection(lambda: calls.append("done"))
+    assert not calls
+
+    mw._background_op_count = 0
+    progress.scheduled.pop()()
+    assert calls == ["sync"]
+
+    mw._background_op_count = 0
+    progress.scheduled.pop()()
+    assert calls == ["sync", "close", "done"]
+
+
 def test_profile_unload_cancels_rwkv_background_work_before_closing_collection(
     monkeypatch,
 ) -> None:
@@ -665,8 +693,17 @@ def test_profile_unload_cancels_rwkv_background_work_before_closing_collection(
     mw.deckBrowser = SimpleNamespace(
         cancel_rwkv_count_refresh=lambda: calls.append("cancel rwkv counts")
     )
-    mw.unloadCollection = lambda _callback: calls.append(  # type: ignore[method-assign]
-        "unload collection"
+
+    def unload_collection(callback: Callable[[], None]) -> None:
+        calls.append("unload collection")
+        callback()
+
+    mw.unloadCollection = unload_collection  # type: ignore[method-assign]
+    mw._unloadProfile = lambda: calls.append("unload profile")  # type: ignore[method-assign]
+    monkeypatch.setattr(
+        aqt.rwkv_scheduler,
+        "end_rwkv_profile_session",
+        lambda: calls.append("retire rwkv state"),
     )
     monkeypatch.setattr(
         aqt.rwkv_scheduler,
@@ -692,6 +729,9 @@ def test_profile_unload_cancels_rwkv_background_work_before_closing_collection(
         "cancel rwkv workload",
         "profile will close",
         "unload collection",
+        "retire rwkv state",
+        "unload profile",
+        "done",
     ]
 
 
@@ -771,9 +811,9 @@ def test_cleanup_and_exit_closes_profile_manager(monkeypatch) -> None:
     mw.cleanupAndExit()
 
     assert calls == [
+        "await_backup_completion",
         "unload_errors",
         "shutdown_media",
-        "await_backup_completion",
         "close_pm",
         "cleanup_toolbar",
         "cleanup_web",

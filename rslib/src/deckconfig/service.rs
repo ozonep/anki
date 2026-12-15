@@ -243,6 +243,7 @@ impl From<anki_proto::deck_config::DeckConfigId> for DeckConfigId {
 mod tests {
     use std::assert_matches;
 
+    use anki_proto::deck_config::RwkvReviewMinimum;
     use anki_proto::generic::Json;
     use fsrs::DEFAULT_PARAMETERS;
 
@@ -507,6 +508,92 @@ mod tests {
             "renamed"
         );
 
+        Ok(())
+    }
+
+    fn review_minimum(col: &mut Collection, id: DeckId) -> Result<RwkvReviewMinimum> {
+        Ok(col
+            .get_deck_configs_for_update(id)?
+            .current_deck
+            .unwrap()
+            .limits
+            .unwrap()
+            .rwkv_review_minimum
+            .unwrap())
+    }
+
+    #[test]
+    fn rwkv_review_minimum_can_override_a_shared_preset_and_return_to_it() -> Result<()> {
+        let mut col = Collection::new();
+        let parent = DeckAdder::new("Languages").add(&mut col);
+        let child = DeckAdder::new("Languages::Japanese").add(&mut col);
+        assert_eq!(parent.config_id(), child.config_id());
+        let mut request = update_request_for_deck(&mut col, parent.id)?;
+        request.configs[0]
+            .config
+            .as_mut()
+            .unwrap()
+            .rwkv_review_minimum_reviews_per_day = 40;
+        let minimum = |col: &mut Collection, id| review_minimum(col, id).map(|m| m.deck_override);
+        request.limits.get_or_insert_default().rwkv_review_minimum = Some(RwkvReviewMinimum {
+            deck_override: Some(0),
+            ..Default::default()
+        });
+        let _ = DeckConfigService::update_deck_configs(&mut col, request.clone())?;
+        assert_eq!(minimum(&mut col, parent.id)?, Some(0));
+        assert_eq!(minimum(&mut col, child.id)?, None);
+        assert_eq!(
+            col.get_deck_config(child.config_id().unwrap(), false)?
+                .unwrap()
+                .inner
+                .rwkv_review_minimum_reviews_per_day,
+            40
+        );
+
+        // A client without a minimum control must leave the override alone.
+        request.limits.as_mut().unwrap().rwkv_review_minimum = None;
+        let _ = DeckConfigService::update_deck_configs(&mut col, request.clone())?;
+        assert_eq!(minimum(&mut col, parent.id)?, Some(0));
+
+        request.limits.as_mut().unwrap().rwkv_review_minimum = Some(RwkvReviewMinimum::default());
+        let _ = DeckConfigService::update_deck_configs(&mut col, request)?;
+        assert_eq!(minimum(&mut col, parent.id)?, None);
+        col.undo()?;
+        assert_eq!(minimum(&mut col, parent.id)?, Some(0));
+        Ok(())
+    }
+
+    #[test]
+    fn today_only_minimum_survives_older_clients_and_expires_at_rollover() -> Result<()> {
+        let mut col = Collection::new();
+        let id = DeckId(1);
+        let mut request = update_request_for_deck(&mut col, id)?;
+        let saved = RwkvReviewMinimum {
+            deck_override: Some(12),
+            today_override: Some(0),
+            today_active: Some(true),
+        };
+        request.limits.get_or_insert_default().rwkv_review_minimum = Some(saved);
+        let _ = DeckConfigService::update_deck_configs(&mut col, request.clone())?;
+        assert_eq!(review_minimum(&mut col, id)?, saved);
+
+        // A client with just the deck override doesn't know about Today only.
+        request.limits.as_mut().unwrap().rwkv_review_minimum = Some(RwkvReviewMinimum {
+            deck_override: Some(12),
+            ..Default::default()
+        });
+        let _ = DeckConfigService::update_deck_configs(&mut col, request.clone())?;
+        assert_eq!(review_minimum(&mut col, id)?, saved);
+
+        col.set_creation_stamp(col.storage.creation_stamp()?.adding_secs(-86_400))?;
+        let expired = RwkvReviewMinimum {
+            today_active: Some(false),
+            ..saved
+        };
+        assert_eq!(review_minimum(&mut col, id)?, expired);
+        request.limits.as_mut().unwrap().rwkv_review_minimum = Some(expired);
+        let _ = DeckConfigService::update_deck_configs(&mut col, request)?;
+        assert_eq!(review_minimum(&mut col, id)?.today_active, Some(false));
         Ok(())
     }
 

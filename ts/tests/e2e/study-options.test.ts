@@ -166,12 +166,53 @@ test("RWKV-Instant study layout saves new cards ignoring the minimum from Daily 
     await expect(rwkvCard.getByRole("checkbox", { name: "Also honor subdeck minimums", exact: true }))
         .toHaveCount(0);
     await expect(ignore).toBeDisabled();
+    const scope = limits.getByRole("combobox", { name: "Review minimum scope", exact: true });
+    await expect(scope).toHaveText("Preset");
+    await scope.click();
+    await page.getByRole("option", { name: "This deck", exact: true }).click();
     await limits.getByRole("spinbutton", { name: "Minimum reviews per day", exact: true }).fill("5");
     await expect(ignore).toBeEnabled();
     await expect(ignore).not.toBeChecked();
     await ignore.check();
     await page.getByRole("button", { name: "Save", exact: true }).click();
     await expect.poll(() => saved?.configs.at(-1)?.config?.rwkvReviewNewCardsIgnoreMinimumReviews).toBe(true);
+    expect(saved?.limits?.rwkvReviewMinimum?.deckOverride).toBe(5);
+    expect(saved?.configs.at(-1)?.config?.rwkvReviewMinimumReviewsPerDay).toBe(0);
+});
+
+test("study layout can reuse an expired minimum or disable it just for today", async ({ page }) => {
+    let saved: UpdateDeckConfigsRequest | undefined;
+    await page.route("**/_anki/getDeckConfigsForUpdate", async (route) => {
+        const response = await route.fetch();
+        const data = DeckConfigsForUpdate.fromBinary(await response.body());
+        const config = data.allConfig.find((entry) => entry.config!.id === data.currentDeck!.configId)!.config!.config!;
+        config.rwkvReviewInstantOrderEnabled = true;
+        config.rwkvReviewMinimumReviewsPerDay = 40;
+        const minimum = data.currentDeck!.limits!.rwkvReviewMinimum!;
+        minimum.todayOverride = 8;
+        minimum.todayActive = false;
+        await route.fulfill({ response, body: Buffer.from(data.toBinary()) });
+    });
+    await page.route("**/_anki/updateDeckConfigsAndClose", async (route) => {
+        saved = decodeRequestBody(route.request(), UpdateDeckConfigsRequest);
+        await route.fulfill({ body: Buffer.from(new OpChanges().toBinary()) });
+    });
+    await page.goto("/deck-options/1");
+    const scope = page.getByRole("combobox", { name: "Review minimum scope" });
+    const minimum = page.getByRole("spinbutton", { name: "Minimum reviews per day", exact: true });
+    await expect(scope).toHaveText("Preset");
+    await expect(minimum).toHaveValue("40");
+    await scope.click();
+    await page.getByRole("option", { name: "Today only", exact: true }).click();
+    await expect(minimum).toHaveValue("8");
+    await minimum.fill("0");
+    await minimum.blur();
+    await expect(page.getByRole("checkbox", { name: "New cards ignore minimum reviews" })).toBeDisabled();
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await expect.poll(() => saved?.limits?.rwkvReviewMinimum?.todayOverride).toBe(0);
+    expect(saved?.limits?.rwkvReviewMinimum?.todayActive).toBe(true);
+    expect(saved?.limits?.rwkvReviewMinimum?.deckOverride).toBeUndefined();
+    expect(saved?.configs.at(-1)?.config?.rwkvReviewMinimumReviewsPerDay).toBe(40);
 });
 
 test("study layout Daily Limits help hides the RWKV entries while RWKV-Instant is off", async ({ page }) => {

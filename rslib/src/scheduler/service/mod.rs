@@ -957,7 +957,10 @@ impl crate::services::SchedulerService for Collection {
         )
     }
 
-    fn set_rwkv_stats_graph_scores(&mut self, input: RwkvStatsGraphScoresRequest) -> Result<()> {
+    fn set_rwkv_stats_graph_scores(
+        &mut self,
+        input: RwkvStatsGraphScoresRequest,
+    ) -> Result<generic::Int64> {
         let mut scores = HashMap::with_capacity(input.scores.len());
         for score in input.scores {
             require!(
@@ -988,6 +991,39 @@ impl crate::services::SchedulerService for Collection {
             );
         }
         self.set_rwkv_stats_graph_score_entries(input.search, scores, input.instant_due)
+            .map(Into::into)
+    }
+
+    fn active_fsrs_validation_folds(
+        &mut self,
+        input: generic::Int64,
+    ) -> Result<scheduler::ReviewCalibrationFolds> {
+        Ok(scheduler::ReviewCalibrationFolds {
+            fold_indices: self.storage.active_fsrs_validation_folds(input.val)?,
+        })
+    }
+
+    fn active_rwkv_test_folds(
+        &mut self,
+        input: generic::Int64,
+    ) -> Result<scheduler::ReviewCalibrationFolds> {
+        Ok(scheduler::ReviewCalibrationFolds {
+            fold_indices: self.storage.active_rwkv_test_folds(input.val)?,
+        })
+    }
+
+    fn rwkv_historical_review_count(
+        &mut self,
+        input: scheduler::RwkvHistoricalReviewCountRequest,
+    ) -> Result<generic::Int64> {
+        self.storage
+            .rwkv_historical_review_count(input.last_review_id, &input.deck_ids)
+            .map(Into::into)
+    }
+
+    fn reuse_rwkv_stats_graph_scores(&mut self, input: generic::Int64) -> Result<generic::Bool> {
+        self.reuse_rwkv_stats_graph_scores(input.val)
+            .map(Into::into)
     }
 
     fn set_rwkv_card_info_score(&mut self, input: RwkvCardInfoScoreRequest) -> Result<()> {
@@ -1164,6 +1200,36 @@ impl crate::services::SchedulerService for Collection {
         input: anki_proto::scheduler::RwkvHistoricalReviewInputsRequest,
     ) -> Result<anki_proto::scheduler::RwkvHistoricalReviewInputsResponse> {
         Collection::rwkv_historical_review_inputs(self, input)
+    }
+
+    fn rwkv_historical_review_rows(
+        &mut self,
+        input: scheduler::RwkvHistoricalReviewRowsRequest,
+    ) -> Result<scheduler::RwkvHistoricalReviewRowsResponse> {
+        let card_ids = input.card_ids.into_iter().map(CardId).collect::<Vec<_>>();
+        let scope = crate::storage::RwkvHistoryScope {
+            card_ids: &card_ids,
+            deck_ids: &input.deck_ids,
+            after_review_id: input.after_review_id,
+            include_new_cards: input.include_new_cards,
+        };
+        let rows = self
+            .storage
+            .rwkv_historical_review_rows_unretained(&[], scope)?
+            .into_iter()
+            .map(|row| scheduler::rwkv_historical_review_rows_response::Row {
+                review_id: row.review_id,
+                card_id: row.card_id,
+                note_id: row.note_id,
+                deck_id: row.deck_id,
+                ease: row.ease,
+                duration_millis: row.duration_millis,
+                review_kind: row.review_kind,
+                interval_days: row.interval_days,
+                ease_factor: row.ease_factor,
+            })
+            .collect();
+        Ok(scheduler::RwkvHistoricalReviewRowsResponse { rows })
     }
 
     fn rwkv_answer_time_history_features(

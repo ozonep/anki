@@ -1,0 +1,395 @@
+# Copyright: Anki Software, LLC and contributors
+# License: GNU AGPL, version 3 or later; http://www.gnu.org/licenses/agpl.html
+
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from threading import current_thread, main_thread
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import Mock
+
+import pytest
+
+import anki.lang
+import aqt
+from anki.collection import Collection, OpChanges
+from anki.decks import DeckId
+from aqt import gui_hooks
+from aqt import rwkv_dashboard as dashboard
+from aqt import rwkv_scheduler as scheduler
+from aqt import rwkv_status as status
+from aqt.qt import QApplication, Qt, QWidget, pyqtSignal
+from aqt.rwkv import runtime_state
+from aqt.rwkv_metrics import ReviewMetrics, read_metrics
+from aqt.toolbar import Toolbar
+
+
+class DashboardWindow(QWidget):
+    rwkv_state_progress = pyqtSignal(str, int, int)
+    toolbar_loaded = pyqtSignal(bool)
+
+
+@pytest.fixture
+def dashboard_window(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[Any]:
+    anki.lang.set_lang("en")
+    for hook in (
+        gui_hooks.profile_did_open,
+        gui_hooks.profile_will_close,
+        gui_hooks.operation_did_execute,
+        gui_hooks.sync_did_finish,
+        gui_hooks.rwkv_state_did_prepare,
+        gui_hooks.rwkv_state_did_change,
+    ):
+        monkeypatch.setattr(hook, "_hooks", [])
+    mw: Any = DashboardWindow()
+    monkeypatch.setattr(aqt, "mw", mw)
+    mw.col = object()
+    mw.toolbarWeb = Mock()
+    mw.toolbarWeb.loadFinished = mw.toolbar_loaded
+    mw.rwkv_status = status.RwkvStatusMonitor(mw)
+    mw.rwkv_status.timer.setInterval(60_000)
+    mw.rwkv_dashboard = dashboard.RwkvDashboard(mw)
+    mw.toolbar = Toolbar(mw, mw.toolbarWeb)
+    yield mw
+    gui_hooks.profile_will_close()
+    mw.deleteLater()
+
+
+@pytest.fixture
+def enabled_window(dashboard_window: Any, tmp_path: Path) -> Any:
+    mw = dashboard_window
+    mw.rwkv_status.folder = tmp_path
+    mw.rwkv_status.enabled = True
+    for name in status.required_files(tmp_path):
+        (tmp_path / name).write_bytes(b"test")
+    return mw
+
+
+def test_toolbar_draw_restores_unchanged_rwkv_status(dashboard_window: Any) -> None:
+    mw = dashboard_window
+    mw.rwkv_status.current = ("ready", "Context loaded")
+
+    # AnkiMorphs Recalc replaces the toolbar page without changing RWKV state.
+    mw.toolbar.draw()
+
+    update = mw.toolbarWeb.eval.call_args.args[0]
+    assert '"ready"' in update
+    assert "Context loaded" in update
+
+    mw.toolbarWeb.reset_mock()
+    mw.toolbarWeb.loadFinished.emit(True)
+    mw.toolbarWeb.eval.assert_called_once_with(update)
+
+
+def test_toolbar_tracks_rwkv_progress_and_completion_without_polling(
+    enabled_window: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mw = enabled_window
+    monkeypatch.setattr(scheduler, "_rwkv_resident_state_ready", lambda mw: True)
+
+    mw._rwkv_state_cache_loading = True
+    mw.rwkv_state_progress.emit("Building", 1, 2)
+    assert '"loading"' in mw.toolbarWeb.eval.call_args.args[0]
+
+    mw._rwkv_state_cache_loading = False
+    mw.toolbarWeb.reset_mock()
+    gui_hooks.rwkv_state_did_prepare(Mock())
+    mw.toolbarWeb.eval.assert_not_called()
+    gui_hooks.rwkv_state_did_prepare(mw)
+    assert '"ready"' in mw.toolbarWeb.eval.call_args.args[0]
+
+
+def test_worker_recovery_publishes_latest_status_once_on_main_thread(
+    enabled_window: Any, qapp: QApplication
+) -> None:
+    mw = enabled_window
+    changes = []
+    gui_hooks.rwkv_state_did_change.append(
+        lambda window, state, message: changes.append(
+            (state, message, current_thread())
+        )
+    )
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        worker.submit(
+            scheduler._set_rwkv_state_cache_recovery_scheduled, mw, True
+        ).result()
+        assert changes == []
+        qapp.processEvents()
+        assert changes == [("loading", "Preparing RWKV state…", main_thread())]
+
+        def finish_recovery() -> None:
+            scheduler._set_rwkv_state_cache_recovery_scheduled(mw, False)
+            scheduler._set_rwkv_state_cache_recovery_failed(mw, True)
+
+        worker.submit(finish_recovery).result()
+        qapp.processEvents()
+    assert changes[1:] == [("error", "RWKV state could not be built.", main_thread())]
+
+    scheduler._set_rwkv_state_cache_recovery_failed(mw, False)
+    scheduler.mark_rwkv_state_declined(mw, source="startup prompt")
+    qapp.processEvents()
+    assert changes[2:] == [("error", "The state build was postponed.", main_thread())]
+
+
+def test_resident_state_and_file_changes_share_one_status_hook(
+    enabled_window: Any, qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mw = enabled_window
+    mw.col = SimpleNamespace(db=object())
+    reviewer = SimpleNamespace(mw=mw)
+    backend = Mock()
+    key = (id(backend), id(mw.col))
+    monkeypatch.setattr(runtime_state, "_reviewer_backend", backend)
+    monkeypatch.setitem(runtime_state._reviewer_backend_warmup_states, key, None)
+    changes = []
+    gui_hooks.rwkv_state_did_change.append(
+        lambda window, state, message: changes.append(state)
+    )
+    monitor = mw.rwkv_status
+    monitor.refresh()
+    with scheduler._temporary_reviewer_backend_operation(
+        reviewer,
+        backend,
+        cache_snapshot=lambda: b"state",
+        restore_cache_snapshot=Mock(),
+    ):
+        qapp.processEvents()
+        assert changes == ["ready", "loading"]
+    qapp.processEvents()
+    assert changes == ["ready", "loading", "ready"]
+
+    gui_hooks.rwkv_state_did_prepare(mw)
+    monitor.timer.timeout.emit()
+    assert changes == ["ready", "loading", "ready"]
+    store = monitor.folder / scheduler._RWKV_STATE_CACHE_STORE_FILE
+    store.write_bytes(b"")
+    monitor.timer.timeout.emit()
+    store.write_bytes(b"restored")
+    monitor.timer.timeout.emit()
+    assert changes[3:] == ["error", "ready"]
+
+
+def test_queued_status_check_does_not_follow_a_profile_switch(
+    enabled_window: Any, qapp: QApplication
+) -> None:
+    mw = enabled_window
+    scheduler._set_rwkv_state_cache_loading(mw, True)
+    gui_hooks.profile_will_close()
+    mw.col = object()
+    qapp.processEvents()
+    mw.toolbarWeb.eval.assert_not_called()
+    assert mw.rwkv_status.current is None
+
+
+def test_warmup_start_during_status_check_does_not_publish_a_cold_error(
+    enabled_window: Any, qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mw = enabled_window
+    changes = []
+    gui_hooks.rwkv_state_did_change.append(
+        lambda window, state, message: changes.append(state)
+    )
+
+    def started_during_file_check(window: Any) -> bool:
+        scheduler._set_rwkv_state_cache_loading(window, True)
+        return False
+
+    monkeypatch.setattr(
+        scheduler, "_rwkv_resident_state_ready", started_during_file_check
+    )
+    mw.rwkv_status.refresh()
+    qapp.processEvents()
+    assert changes == ["loading"]
+
+
+def test_toolbar_tracks_rwkv_presets_on_profile_open_edit_and_sync(
+    dashboard_window: Any, tmp_path: Path
+) -> None:
+    mw = dashboard_window
+    mw.pm = SimpleNamespace(profileFolder=lambda: tmp_path)
+    mw.reviewer = SimpleNamespace(mw=mw)
+    mw.col = Mock()
+    mw.col.decks.all_config.return_value = [{}]
+    gui_hooks.profile_did_open()
+    assert '"disabled"' in mw.toolbarWeb.eval.call_args.args[0]
+
+    mw.col.decks.all_config.return_value = [{"rwkvReviewInstantOrderEnabled": True}]
+    gui_hooks.operation_did_execute(OpChanges(deck_config=True), None)
+    assert '"error"' in mw.toolbarWeb.eval.call_args.args[0]
+
+    mw.col.decks.all_config.return_value = [{}]
+    gui_hooks.sync_did_finish()
+    assert '"disabled"' in mw.toolbarWeb.eval.call_args.args[0]
+    gui_hooks.profile_will_close()
+    assert mw.rwkv_status.current is None
+    assert not mw.rwkv_status.timer.isActive()
+
+
+def test_dashboard_opens_one_nonmodal_window_with_native_controls(
+    dashboard_window: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mw = dashboard_window
+    mw.pm = SimpleNamespace(profile={})
+    mw.garbage_collect_on_dialog_finish = Mock()
+    web: Any = QWidget()
+    web.set_bridge_command = Mock()
+    web.hide_while_preserving_layout = web.hide
+    web.load_sveltekit_page = Mock()
+    web.cleanup = Mock()
+    monkeypatch.setattr(dashboard, "AnkiWebView", Mock(return_value=web))
+    controller = mw.rwkv_dashboard
+    mw.rwkv_status.folder = tmp_path
+    monkeypatch.setattr(mw.rwkv_status, "refresh_config", Mock())
+
+    try:
+        controller.open()
+        window = controller.dialog
+        assert window is not None and window.isVisible()
+        assert window.windowType() == Qt.WindowType.Window
+        assert window.windowModality() == Qt.WindowModality.NonModal
+        assert window.windowFlags() & Qt.WindowType.WindowCloseButtonHint
+
+        window.showMinimized()
+        controller.open()
+        assert controller.dialog is window
+        assert not window.isMinimized()
+
+        assert window.close()
+        assert controller.dialog is None
+        web.cleanup.assert_called_once()
+    finally:
+        if dialog := controller.dialog:
+            dialog.close()
+
+
+def test_daily_windows_include_partial_days_and_history_before_plot() -> None:
+    today = date(2026, 12, 12)
+    metrics = ReviewMetrics(today)
+    metrics.add(today - timedelta(days=32), True, 0.6, None)
+    metrics.add(today - timedelta(days=2), True, 0.7, None)
+    metrics.add(today - timedelta(days=2), False, 0.9, None)
+    metrics.add(today, True, None, None)
+    daily = metrics.daily()
+    assert [row["day"] for row in daily] == [-2, 0]
+    assert daily[-1]["forecast"] is None
+    assert daily[0]["forecast"] == pytest.approx(0.8)
+    assert metrics.daily(2)[-1] == {
+        "day": 0,
+        "date": "2026-12-12",
+        "start": "2026-12-10",
+        "count": 2,
+        "remembered": 1,
+        "predictions": 1,
+        "forecast": pytest.approx(0.9),
+    }
+    assert metrics.daily(10)[0]["count"] == 3
+    assert metrics.daily(10)[-1]["start"] == "2026-11-10"
+
+
+def test_matching_predictions_use_separate_calibration_bins_and_signed_errors() -> None:
+    metrics = ReviewMetrics(date.today())
+    metrics.add(date.today(), True, 0.9, 0.8)
+    metrics.add(date.today(), False, 0.9, 0.8)
+    metrics.add(date.today(), True, 0.9, None)
+    metrics.add(date.today(), True, 0, 1)
+    result = metrics.comparison()
+    assert result["rwkv"][14] == {"first": 0.9, "second": 0.5, "count": 2}
+    assert result["fsrs"][10] == {"first": 0.8, "second": 0.5, "count": 2}
+    assert result["fsrs"][19]["first"] == 1
+    assert result["um"] == [
+        {"first": -1, "second": 0, "count": 1},
+        {"first": 0.4, "second": pytest.approx(0.3), "count": 2},
+    ]
+
+
+def test_read_profile_caches_excludes_training_same_day_and_mismatched_folds(
+    tmp_path: Path,
+) -> None:
+    col = Collection(str(tmp_path / "collection.anki2"))
+    try:
+        notetype = col.models.current()
+        assert notetype
+        note = col.new_note(notetype)
+        note.fields[0] = "dashboard"
+        col.add_note(note, DeckId(1))
+        cid = note.cards()[0].id
+        first = datetime.now().replace(hour=12) - timedelta(days=10)
+
+        def review(day: int, second: int = 0) -> int:
+            rid = int((first + timedelta(days=day, seconds=second)).timestamp() * 1000)
+            col.db.execute(
+                "insert into revlog values (?,?,0,3,1,1,2500,1000,1)", rid, cid
+            )
+            return rid
+
+        def cache(
+            model: str,
+            rid: int,
+            role: str,
+            prediction: float,
+            source: str = "rwkv_review",
+            updated: int = 1,
+            fold: int = -1,
+        ) -> None:
+            col.db.execute(
+                f"insert into retrievability_cache.search_stats_{model}_review_retrievability "
+                "values (?,?,?,?,?,?)",
+                rid,
+                prediction,
+                source,
+                updated,
+                role,
+                fold,
+            )
+
+        review(0)
+        live = review(1)
+        cache("fsrs", live, "post_optimization", 0.8)
+        cache("rwkv", live, "post_optimization", 0.9)
+        cache("rwkv", live, "final_fit", 0.3, "rwkv_calibration_recompute", 2)
+        cache("rwkv", review(1, 1), "post_optimization", 0.2)
+        train = review(2)
+        cache("fsrs", train, "post_optimization", 0.4)
+        cache("rwkv", train, "test_fold", 0.5, fold=0)
+        cache("rwkv", train, "final_fit", 0.6, "rwkv_calibration_train", 2)
+        cache("rwkv", train, "final_fit", 0.7, "rwkv_calibration_recompute", 3)
+        mismatch = review(3)
+        cache("fsrs", mismatch, "validation_fold", 0.7, fold=1)
+        cache("rwkv", mismatch, "test_fold", 0.6, fold=2)
+        replay = review(4)
+        cache("fsrs", replay, "post_optimization", 0.6)
+        cache("rwkv", replay, "final_fit", 0.7, "rwkv_calibration_recompute")
+        metrics = read_metrics(col)
+        assert [row["predictions"] for row in metrics.daily()] == [0, 1, 0, 1, 1]
+        assert metrics.daily()[1]["forecast"] == pytest.approx(0.9)
+        assert sum(b["count"] for b in metrics.comparison()["um"]) == 2
+    finally:
+        col.close()
+
+
+def test_status_tracks_build_missing_files_and_write_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    anki.lang.set_lang("en")
+    mw: Any = SimpleNamespace(loading=False)
+    monkeypatch.setattr(scheduler, "rwkv_state_cache_loading", lambda mw: mw.loading)
+    monkeypatch.setattr(scheduler, "_rwkv_resident_state_ready", lambda mw: True)
+    monkeypatch.setattr(scheduler, "rwkv_state_declined", lambda mw: False)
+    assert status.state_status(mw, tmp_path, False)[0] == "disabled"
+    assert status.state_status(mw, tmp_path, True)[0] == "error"
+    mw.loading = True
+    assert status.state_status(mw, tmp_path, True)[0] == "loading"
+    for row in status.state_files(tmp_path):
+        assert row["size"] is None
+        (tmp_path / row["name"]).write_bytes(b"test")
+    mw.loading = False
+    assert status.state_status(mw, tmp_path, True)[0] == "ready"
+    assert all(
+        row["size"] == 4 and row["modified"] for row in status.state_files(tmp_path)
+    )
+    mw._rwkv_state_write_error = "OSError"
+    assert status.state_status(mw, tmp_path, True)[0] == "error"

@@ -265,7 +265,12 @@ impl NodeLimits {
 fn remaining_rwkv_review_minimum(deck: &Deck, config: Option<&DeckConfig>, today: u32) -> u32 {
     let minimum = config
         .filter(|config| config.inner.rwkv_review_instant_order_enabled)
-        .map(|config| config.inner.rwkv_review_minimum_reviews_per_day)
+        .map(|config| {
+            deck.rwkv_review_minimum_today()
+                .and_then(|limit| limit_if_today(limit, today))
+                .or_else(|| deck.rwkv_review_minimum())
+                .unwrap_or(config.inner.rwkv_review_minimum_reviews_per_day)
+        })
         .unwrap_or_default();
     // Not the studied count itself: Custom study lowers it to raise the
     // review limit, which must not raise the minimum (anki-rwkv issue #7).

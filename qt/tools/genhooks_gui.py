@@ -377,6 +377,18 @@ hooks = [
         doc="""Allow to update the deck browser window. E.g. change its title.""",
     ),
     Hook(
+        name="deck_browser_did_update_counts",
+        args=[
+            "deck_browser: aqt.deckbrowser.DeckBrowser",
+            "new_count: int",
+            "learn_count: int",
+            "review_count: int",
+        ],
+        doc="""The deck list has rendered or its background count refresh has
+        completed. These are the root deck tree totals for the current page.
+        Use them instead of requesting the deck tree on the main thread.""",
+    ),
+    Hook(
         name="deck_browser_will_render_content",
         args=[
             "deck_browser: aqt.deckbrowser.DeckBrowser",
@@ -715,6 +727,14 @@ hooks = [
 
         This will also be called when the legacy mw.reset() is used.
         """,
+    ),
+    Hook(
+        name="rwkv_state_did_change",
+        args=["mw: aqt.AnkiQt", "state: str", "message: str"],
+        doc="""Called on the main thread with the initial RWKV status for a profile
+        and whenever its state or message changes. State is disabled, loading,
+        ready or error. The message is localized. Queued changes are coalesced
+        so listeners see the current status of the active collection.""",
     ),
     Hook(
         name="rwkv_state_did_prepare",

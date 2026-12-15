@@ -1380,6 +1380,55 @@ impl RwkvInference {
         ))
     }
 
+    pub(crate) fn has_review_history(&self) -> bool {
+        self.features.review_index != 0
+    }
+
+    pub(crate) fn rebuild_bytes_per_row(&self) -> usize {
+        // Budget for distinct streams and dense matrices even when replay
+        // can defer low-rank decoding. The interleaved engine holds all
+        // scopes at once, Big processes one module at a time.
+        // Allow for projections, shifts, feature rows and recurrence scratch.
+        let layers = self.module_layers();
+        let active_layers = if SMALL_MODEL {
+            layers.iter().sum::<usize>()
+        } else {
+            layers.into_iter().max().unwrap()
+        };
+        (active_layers * HEADS * HEAD_SIZE * HEAD_SIZE + 32 * D_MODEL) * size_of::<f32>()
+    }
+
+    pub(crate) fn replay_state_chunk(
+        &mut self,
+        other: Option<&mut Self>,
+        inputs: &[ReviewInput],
+        keep_curve: &[bool],
+        checkpoint: bool,
+    ) -> io::Result<()> {
+        if let Some(partner) = other {
+            if self.session_inputs() != partner.session_inputs()
+                || self.model.leak_free_inputs != partner.model.leak_free_inputs
+                || self.module_layers() != partner.module_layers()
+                || self
+                    .model
+                    .modules
+                    .iter()
+                    .zip(&partner.model.modules)
+                    .any(|(a, b)| a.precision != b.precision)
+            {
+                let (a, b) = rayon::join(
+                    || bulk::replay_state_chunk(self, None, inputs, keep_curve, checkpoint),
+                    || bulk::replay_state_chunk(partner, None, inputs, keep_curve, checkpoint),
+                );
+                a?;
+                return b;
+            }
+            bulk::replay_state_chunk(self, Some(partner), inputs, keep_curve, checkpoint)
+        } else {
+            bulk::replay_state_chunk(self, None, inputs, keep_curve, checkpoint)
+        }
+    }
+
     pub fn warm_up_reviews(
         &mut self,
         reviews: Vec<ReviewInput>,
@@ -3417,6 +3466,12 @@ impl FeatureState {
     }
 
     fn features_for(&mut self, input: &ReviewInput) -> Vec<f32> {
+        let mut features = Vec::with_capacity(self.width());
+        self.append_features(input, &mut features);
+        features
+    }
+
+    fn append_features(&self, input: &ReviewInput, features: &mut Vec<f32>) {
         #[cfg(test)]
         let profile_started = rwkv_warmup_profile_start();
 
@@ -3467,7 +3522,7 @@ impl FeatureState {
             today_new_cards += 1;
         }
 
-        let mut features = Vec::with_capacity(self.width());
+        let start = features.len();
         features.extend([
             scale_elapsed_days(elapsed_days),
             scale_elapsed_days_cumulative(elapsed_days_cumulative),
@@ -3507,7 +3562,7 @@ impl FeatureState {
             if input.is_query { 1.0 } else { 0.0 },
         ]);
         if let Some(session) = &self.session {
-            debug_assert_eq!(features.len(), SESSION_FEATURE_OFFSET);
+            debug_assert_eq!(features.len() - start, SESSION_FEATURE_OFFSET);
             features.extend(session.features(input.show_millis));
         }
 
@@ -3525,18 +3580,20 @@ impl FeatureState {
                 );
             }
         }
-        append_day_offset_encoding(&mut features, day_offset, day_offset_first);
-        debug_assert_eq!(features.len(), self.width());
+        append_day_offset_encoding(features, day_offset, day_offset_first);
+        debug_assert_eq!(features.len() - start, self.width());
         #[cfg(test)]
         rwkv_warmup_profile_record(RwkvWarmupProfileBucket::FeaturesFor, profile_started);
-        features
     }
 
     fn store_review(&mut self, input: &ReviewInput) {
+        self.assign_id_encodings(input);
+        self.store_review_after_encoding(input);
+    }
+
+    fn store_review_after_encoding(&mut self, input: &ReviewInput) {
         #[cfg(test)]
         let profile_started = rwkv_warmup_profile_start();
-
-        self.assign_id_encodings(input);
 
         let elapsed_seconds = elapsed_seconds(input);
         let elapsed_days = elapsed_days(input, elapsed_seconds);
@@ -4617,7 +4674,8 @@ impl SrsModel {
         Ok(())
     }
 
-    /// The feature MLP shared by the per-review and bulk replay paths.
+    /// Per-review feature encoder. Bulk replay batches this in
+    /// `feature_mlp_rows`.
     fn feature_mlp(&self, features: &[f32]) -> Vec<f32> {
         let mut features = features.to_vec();
         self.zero_unused_features(&mut features);
@@ -7572,12 +7630,15 @@ impl TimeMixer {
         let mut packed_matrix = None;
         if precision.is_lowrank() {
             packed_matrix = state.and_then(|state| state.packed_matrix.clone());
-            precision.round_written_matrix(
-                &mut next_matrix,
-                &mut packed_matrix,
-                state_matrix,
-                &parts.v,
-            );
+            precision.round_written_matrices(&mut [precision::WrittenMatrix {
+                values: &mut next_matrix,
+                packed: &mut packed_matrix,
+                previous: state_matrix,
+                factors: None,
+                pack: true,
+                v: &parts.v,
+                reconstruct: true,
+            }]);
         }
 
         let output = (
@@ -8005,6 +8066,8 @@ struct TimeMixParts {
 #[derive(Clone)]
 struct TimeState {
     x_shift: Vec<f32>,
+    // Empty only between low-rank bulk sweeps, when packed_matrix holds
+    // the complete state and the worker has released its dense buffer.
     matrix: Vec<f32>,
     packed_matrix: Option<precision::PackedMatrix>,
 }
@@ -9262,6 +9325,12 @@ impl Norm {
     fn apply_batch(&self, input: &[f32], rows: usize, out: &mut Vec<f32>) {
         assert_eq!(input.len(), rows * self.dim);
         out.resize(rows * self.dim, 0.0);
+        self.apply_batch_into(input, out);
+    }
+
+    fn apply_batch_into(&self, input: &[f32], out: &mut [f32]) {
+        assert_eq!(input.len(), out.len());
+        assert!(input.len().is_multiple_of(self.dim));
         // Accumulate independent rows together, keeping each row's reduction
         // order unchanged so SIMD does not change normalization results.
         const LANES: usize = 4;
@@ -9270,6 +9339,7 @@ impl Norm {
         #[cfg(target_arch = "aarch64")]
         if group_size.is_multiple_of(4) && group_size * self.groups == self.dim {
             assert!(self.weight.len() == self.dim && self.bias.len() == self.dim);
+            let rows = input.len() / self.dim;
             let mut row = 0;
             // SAFETY: aarch64 guarantees NEON support. Each call reads and
             // writes the `4 * BLOCKS` complete rows starting at `row`, which
@@ -9361,12 +9431,12 @@ fn single_timestep(
 ) -> (Vec<f32>, Vec<f32>) {
     let mut next_state = vec![0.0; HEADS * HEAD_SIZE * HEAD_SIZE];
     let mut out = vec![0.0; D_MODEL];
-    single_timestep_into(r, k, v, w, a, k_deformed, state, &mut out, &mut next_state);
+    single_timestep_into::<true>(r, k, v, w, a, k_deformed, state, &mut out, &mut next_state);
     (out, next_state)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn single_timestep_into(
+fn single_timestep_into<const READOUT: bool>(
     r: &[f32],
     k: &[f32],
     v: &[f32],
@@ -9397,7 +9467,7 @@ fn single_timestep_into(
     let (next_state, _) = next_state.as_chunks_mut::<{ HEAD_SIZE * HEAD_SIZE }>();
     let (out, _) = out.as_chunks_mut::<HEAD_SIZE>();
     for head in 0..HEADS {
-        single_timestep_head(
+        single_timestep_head::<READOUT>(
             &r[head],
             &k[head],
             &v[head],
@@ -9428,7 +9498,7 @@ fn single_timestep_into(
 #[cfg(any(not(target_arch = "aarch64"), test))]
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn single_timestep_head_separate(
+fn single_timestep_head_separate<const READOUT: bool>(
     r: &[f32],
     k: &[f32],
     v: &[f32],
@@ -9444,8 +9514,10 @@ fn single_timestep_head_separate(
         *dot = dot_product(row, key_deformed);
     }
     update_recurrence_head(k, v, w, a, key_deformed, state, &state_dot_k, next_state);
-    for (row, value) in next_state.chunks_exact(HEAD_SIZE).zip(out) {
-        *value = dot_product(row, r);
+    if READOUT {
+        for (row, value) in next_state.chunks_exact(HEAD_SIZE).zip(out) {
+            *value = dot_product(row, r);
+        }
     }
 }
 
@@ -9459,7 +9531,7 @@ use self::single_timestep_head_separate as single_timestep_head;
 #[cfg(target_arch = "aarch64")]
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn single_timestep_head(
+fn single_timestep_head<const READOUT: bool>(
     r: &[f32; HEAD_SIZE],
     k: &[f32; HEAD_SIZE],
     v: &[f32; HEAD_SIZE],
@@ -9499,10 +9571,14 @@ fn single_timestep_head(
                     let injected = vmulq_f32(value, vld1q_f32(k.as_ptr().add(col)));
                     let updated = vaddq_f32(vsubq_f32(weighted, penalty), injected);
                     vst1q_f32(next.as_mut_ptr().add(col), updated);
-                    *sum = vfmaq_f32(*sum, updated, vld1q_f32(r.as_ptr().add(col)));
+                    if READOUT {
+                        *sum = vfmaq_f32(*sum, updated, vld1q_f32(r.as_ptr().add(col)));
+                    }
                 }
             }
-            *result = vaddvq_f32(combine_dot_accumulators_neon(sums));
+            if READOUT {
+                *result = vaddvq_f32(combine_dot_accumulators_neon(sums));
+            }
         }
     }
 }
@@ -9763,7 +9839,6 @@ fn time_shift_mix_row(
 }
 
 /// `normalize_heads_in_place()` followed by `scale_heads_in_place()`.
-#[cfg(any(target_os = "macos", test))]
 fn normalize_scale_heads_in_place(values: &mut [f32], scales: &[f32]) {
     assert!(values.len() == D_MODEL && scales.len() == HEADS);
 
@@ -9783,7 +9858,6 @@ fn normalize_scale_heads_in_place(values: &mut [f32], scales: &[f32]) {
 
 /// Adds the per-head bonus to the group-normed recurrence output and applies
 /// the output gate: `output = g * (output + sum_head(r * bonus * k) * v)`.
-#[cfg(any(target_os = "macos", test))]
 fn bonus_gate_in_place(
     output: &mut [f32],
     r: &[f32],
@@ -9808,7 +9882,7 @@ fn bonus_gate_in_place(
 }
 
 /// Portable reference for `bonus_gate_in_place()`.
-#[cfg(any(all(target_os = "macos", not(target_arch = "aarch64")), test))]
+#[cfg(any(not(target_arch = "aarch64"), test))]
 fn bonus_gate_scalar(
     output: &mut [f32],
     r: &[f32],
@@ -9829,7 +9903,7 @@ fn bonus_gate_scalar(
     }
 }
 
-#[cfg(any(all(target_os = "macos", not(target_arch = "aarch64")), test))]
+#[cfg(any(not(target_arch = "aarch64"), test))]
 fn scale_heads_in_place(values: &mut [f32], scales: &[f32]) {
     debug_assert_eq!(values.len(), D_MODEL);
     debug_assert_eq!(scales.len(), HEADS);
@@ -10559,7 +10633,7 @@ mod tests {
         state[HEAD_SIZE] = f32::from_bits(1);
         let mut expected_state = [0.0; HEAD_SIZE * HEAD_SIZE];
         let mut expected_out = [0.0; HEAD_SIZE];
-        single_timestep_head_separate(
+        single_timestep_head_separate::<true>(
             &r,
             &k,
             &v,
@@ -10572,7 +10646,7 @@ mod tests {
         );
         let mut actual_state = [0.0; HEAD_SIZE * HEAD_SIZE];
         let mut actual_out = [0.0; HEAD_SIZE];
-        single_timestep_head(
+        single_timestep_head::<true>(
             &r,
             &k,
             &v,
@@ -12066,6 +12140,8 @@ order by e.id, e.cid
             StatePrecision::Int4CardsInt8Notes,
             StatePrecision::CompactCardsInt8,
             StatePrecision::CompactCardsInt4,
+            StatePrecision::CompactLowRank(RankSchedule::DEFAULT),
+            StatePrecision::CompactLowRankInt6(RankSchedule::DEFAULT),
         ] {
             let mut sequential =
                 RwkvInference::load_with_precision(weights.clone(), 0.9, 36_500, precision)
@@ -13739,7 +13815,16 @@ order by e.id, e.cid
 
     #[test]
     fn batched_normalization_preserves_scalar_bits() {
-        for (dim, groups) in [(16, 1), (128, 1), (128, 4), (128, 8), (256, 1), (512, 1)] {
+        for (dim, groups) in [
+            (16, 1),
+            (64, 1),
+            (64, 4),
+            (128, 1),
+            (128, 4),
+            (128, 8),
+            (256, 1),
+            (512, 1),
+        ] {
             let norm = Norm {
                 dim,
                 groups,

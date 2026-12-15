@@ -28,6 +28,22 @@ struct RwkvInference {
     answer_time_recalibration: Option<rwkv::AnswerTimeRecalibration>,
 }
 
+/// One full history, consumed in order under the desktop's replay lock.
+#[pyclass(module = "_rsbridge")]
+struct RwkvStateBuild {
+    inner: rwkv::RwkvStateBuild,
+    history: Py<PyBytes>,
+}
+
+#[pymethods]
+impl RwkvStateBuild {
+    fn advance(&mut self, py: Python<'_>, runtime: &mut RwkvInference, end: usize) -> PyResult<()> {
+        let bytes = self.history.bind(py).as_bytes();
+        py.detach(|| self.inner.advance(&mut runtime.inner, bytes, end))
+            .map_err(|err| PyException::new_err(err.to_string()))
+    }
+}
+
 /// An independent copy of the model that serves the answer times, for
 /// fitting the answer-time recalibration (SM175) without holding the
 /// runtime.
@@ -132,6 +148,21 @@ fn open_backend(init_msg: &Bound<'_, PyBytes>) -> PyResult<Backend> {
 
 #[pymethods]
 impl Backend {
+    fn new_collection_handle(&self) -> Self {
+        Self {
+            backend: self.backend.new_collection_handle(),
+        }
+    }
+
+    fn collection_is_open(&self, py: Python<'_>) -> bool {
+        py.detach(|| self.backend.collection_is_open())
+    }
+
+    fn collection_after_full_sync(&self, py: Python<'_>) -> Option<Self> {
+        py.detach(|| self.backend.collection_after_full_sync())
+            .map(|backend| Self { backend })
+    }
+
     fn command<'a>(
         &self,
         py: Python<'a>,
@@ -686,6 +717,23 @@ impl RwkvInference {
                 .warm_up_reviews(parsed_reviews, record_predictions)
         })
         .map_err(|err| PyException::new_err(err.to_string()))
+    }
+
+    fn prepare_state_build(
+        &self,
+        py: Python<'_>,
+        history: &Bound<'_, PyBytes>,
+        checkpoints: Vec<usize>,
+    ) -> PyResult<Option<RwkvStateBuild>> {
+        let bytes = history.as_bytes();
+        py.detach(|| self.inner.prepare_state_build(bytes, &checkpoints))
+            .map(|build| {
+                build.map(|inner| RwkvStateBuild {
+                    inner,
+                    history: history.clone().unbind(),
+                })
+            })
+            .map_err(|err| PyException::new_err(err.to_string()))
     }
 
     fn warm_up_reviews_packed(

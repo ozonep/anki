@@ -767,7 +767,6 @@ def test_answer_buttons_wait_for_pending_scheduling_states() -> None:
     reviewer = Reviewer.__new__(Reviewer)
     progress = Progress()
     reviewer.mw = SimpleNamespace(progress=progress)
-    reviewer._states_mutated = True
     reviewer._scheduling_states_pending = True
     reviewer._v3 = SimpleNamespace(states=SchedulingStates())
     reviewer._answerButtons = lambda: (_ for _ in ()).throw(
@@ -808,7 +807,10 @@ def test_answer_card_populates_empty_scheduling_states_before_answering(
         def __init__(self, after_answer: Callable[[], None]) -> None:
             self._after_answer = after_answer
 
-        def success(self, callback: Callable[[object], None]) -> object:
+        def failure(self, callback: Callable[[Exception], None]) -> Operation:
+            return self
+
+        def success(self, callback: Callable[[object], None]) -> Operation:
             return self
 
         def run_in_background(self, *, initiator: object) -> None:
@@ -873,7 +875,10 @@ def test_answer_card_updates_rwkv_state_and_queue_score_before_advancing(
             self._after_answer = after_answer
             self._callback: Callable[[object], None] | None = None
 
-        def success(self, callback: Callable[[object], None]) -> object:
+        def failure(self, callback: Callable[[Exception], None]) -> Operation:
+            return self
+
+        def success(self, callback: Callable[[object], None]) -> Operation:
             self._callback = callback
             return self
 
@@ -1002,15 +1007,18 @@ def test_after_answering_refreshes_rwkv_queue_order_after_next_card(
     monkeypatch,
 ) -> None:
     calls: list[str] = []
+    budgets = []
     work = object()
     result = object()
 
     def prepare_reviewer_queue_order_async_work(reviewer: object, **kwargs) -> object:
+        budgets.append(kwargs["wait_budget"])
         calls.append("build")
         return work
 
     def score_reviewer_queue_order_async_work(arg: object, **kwargs) -> object:
         assert arg is work
+        budgets.append(kwargs["wait_budget"])
         calls.append("score")
         return result
 
@@ -1018,6 +1026,7 @@ def test_after_answering_refreshes_rwkv_queue_order_after_next_card(
         reviewer: object, arg: object, **kwargs
     ) -> bool:
         assert arg is result
+        budgets.append(kwargs["wait_budget"])
         calls.append("install")
         return True
 
@@ -1094,6 +1103,9 @@ def test_after_answering_refreshes_rwkv_queue_order_after_next_card(
 
     reviewer._run_after_question_shown_callbacks()
 
+    assert len(budgets) == 3
+    assert budgets[0] is budgets[1] is budgets[2]
+    assert budgets[0].remaining_seconds > 0
     assert calls == [
         "intervening:123",
         "next",
@@ -1184,7 +1196,7 @@ def test_after_answering_refreshes_invalidated_rwkv_queue_before_next_card(
     monkeypatch.setattr(
         aqt.rwkv_scheduler,
         "score_reviewer_queue_order_async_work",
-        lambda queued_work, *, wait_for_backend=False: (
+        lambda queued_work, *, wait_for_backend=False, wait_budget=None: (
             calls.append(f"score:{wait_for_backend}") or result
         ),
     )
@@ -1429,8 +1441,10 @@ def test_required_rwkv_queue_refresh_waits_and_retries_stale_install(
         work: object,
         *,
         wait_for_backend: bool = False,
+        wait_budget=None,
     ) -> object:
         assert wait_for_backend is True
+        assert wait_budget is None
         if work is first_work:
             calls.append("score:first")
             return first_result
@@ -2068,6 +2082,7 @@ def test_cleanup_triggers_rwkv_queue_order_exit_refresh(monkeypatch) -> None:
         *,
         reason: str = "review queue",
         wait_for_backend: bool = False,
+        wait_budget=None,
     ) -> object:
         calls.append(f"build:{reason}")
         return work
@@ -3039,7 +3054,9 @@ def test_next_card_retries_after_deferred_rwkv_refresh_before_ending(
         calls.append("build")
         return work
 
-    def score(arg: object, *, wait_for_backend: bool = False) -> object:
+    def score(
+        arg: object, *, wait_for_backend: bool = False, wait_budget=None
+    ) -> object:
         assert arg is work
         assert wait_for_backend is True
         calls.append("score")
@@ -3140,7 +3157,10 @@ def test_answer_rwkv_undo_restored_card_uses_rebuilt_queue(
         def __init__(self, after_answer: Callable[[], None]) -> None:
             self._after_answer = after_answer
 
-        def success(self, callback: Callable[[object], None]) -> object:
+        def failure(self, callback: Callable[[Exception], None]) -> Operation:
+            return self
+
+        def success(self, callback: Callable[[object], None]) -> Operation:
             self.callback = callback
             return self
 
@@ -3262,7 +3282,10 @@ def test_answer_card_updates_rwkv_state_used_by_other_card(
             self._after_answer = after_answer
             self._callback: Callable[[object], None] | None = None
 
-        def success(self, callback: Callable[[object], None]) -> object:
+        def failure(self, callback: Callable[[Exception], None]) -> Operation:
+            return self
+
+        def success(self, callback: Callable[[object], None]) -> Operation:
             self._callback = callback
             return self
 

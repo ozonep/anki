@@ -95,26 +95,129 @@ pub(super) fn replay_simulation_background(
         return Ok(());
     }
     validate_stream_states(states, inputs.iter())?;
-    let mut features = Vec::with_capacity(inputs.len() * inference.features.width());
-    for input in inputs {
-        features.extend(inference.features.features_for(input));
-        inference.features.store_review(input);
-    }
-    let model = inference.model.clone();
-    let mut x = feature_mlp_rows(&model, &features, inputs.len());
+    let model = &inference.model;
+    let features = encode_answers(model, &mut inference.features, inputs);
+    let mut x = project_features(model, &features);
     if SMALL_MODEL {
         run_interleaved(
-            &model,
-            inputs,
+            model,
+            &module_plans(model, inputs),
             states,
             &mut x,
             None,
             BULK_CHUNK_ROWS,
             QueryRecurrence::Exact,
+            None,
         )
     } else {
-        run_state_only_module_wavefront(&model, inputs, states, x, BULK_CHUNK_ROWS).map(|_| ())
+        run_state_only_module_wavefront(model, inputs, states, x, BULK_CHUNK_ROWS, None).map(|_| ())
     }
+}
+
+/// Compute the common history inputs and stream indices once. Each model
+/// still owns its weights, activations, rounded matrices and output curves.
+pub(super) fn replay_state_chunk(
+    inference: &mut RwkvInference,
+    paired: Option<&mut RwkvInference>,
+    inputs: &[ReviewInput],
+    keep_curve: &[bool],
+    checkpoint: bool,
+) -> io::Result<()> {
+    let chunks = warm_up_chunk_rows(inputs.len(), false);
+    let plans = module_plans(&inference.model, inputs);
+    for plan in &plans {
+        plan.validate(&inference.warm_up_states)?;
+        if let Some(other) = &paired {
+            plan.validate(&other.warm_up_states)?;
+        }
+    }
+    let features = encode_answers(&inference.model, &mut inference.features, inputs);
+    let run = |engine: &mut RwkvInference| -> io::Result<()> {
+        let model = &engine.model;
+        let states = &mut engine.warm_up_states;
+        let mut x = project_features(model, &features);
+        if SMALL_MODEL {
+            run_interleaved(
+                model,
+                &plans,
+                states,
+                &mut x,
+                None,
+                chunks,
+                QueryRecurrence::Exact,
+                Some(keep_curve),
+            )?;
+        } else if inputs.len() <= chunks {
+            for (module, plan) in model.modules.iter().zip(&plans) {
+                let outputs = (plan.module_id + 1 == plans.len()).then_some(keep_curve);
+                run_module(
+                    module,
+                    plan,
+                    states,
+                    &mut x,
+                    None,
+                    chunks,
+                    QueryRecurrence::Exact,
+                    outputs,
+                )?;
+            }
+        } else {
+            x = run_state_only_module_wavefront(
+                model,
+                inputs,
+                states,
+                x,
+                chunks,
+                Some(keep_curve),
+            )?;
+        }
+        let curves: Vec<_> = keep_curve
+            .par_iter()
+            .enumerate()
+            .filter(|(_, keep)| **keep)
+            .map(|(i, _)| {
+                let prehead = model.prehead_norm.apply(row(&x, i));
+                (inputs[i].card_id, model.curve_head(&prehead))
+            })
+            .collect();
+        engine.curves.extend(curves);
+        for plan in &plans {
+            let keys = plan.streams.iter().filter_map(|s| s.key);
+            match plan.module_id {
+                0 => states.dirty_card.extend(keys),
+                1 => states.dirty_deck.extend(keys),
+                2 => states.dirty_note.extend(keys),
+                3 => states.dirty_preset.extend(keys),
+                _ => states.global_dirty = true,
+            }
+        }
+        Ok(())
+    };
+    if let Some(other) = paired {
+        let (a, b) = rayon::join(|| run(inference), || run(other));
+        a?;
+        b?;
+        if checkpoint {
+            other.features.clone_from(&inference.features);
+        }
+        Ok(())
+    } else {
+        run(inference)
+    }
+}
+
+fn encode_answers(model: &SrsModel, state: &mut FeatureState, inputs: &[ReviewInput]) -> Vec<f32> {
+    let mut features = Vec::with_capacity(inputs.len() * state.width());
+    for input in inputs {
+        // These are committed answers. Reserve each new ID once in the
+        // same order as a preview, then append directly into the batch.
+        let start = features.len();
+        state.assign_id_encodings(input);
+        state.append_features(input, &mut features);
+        model.zero_unused_features(&mut features[start..]);
+        state.store_review_after_encoding(input);
+    }
+    features
 }
 
 pub(super) fn warm_up_reviews_post_bulk(
@@ -280,20 +383,21 @@ fn warm_up_reviews_bulk_impl(
     // reads the same pre-review states but never advances them.
     #[cfg(test)]
     let profile_started = rwkv_warmup_profile_start();
-    let mut x = feature_mlp_rows(&model, &answer_features, rows);
-    let mut x_query = record_predictions.then(|| feature_mlp_rows(&model, &query_features, rows));
+    let mut x = feature_mlp_rows(&model, answer_features);
+    let mut x_query = record_predictions.then(|| feature_mlp_rows(&model, query_features));
     #[cfg(test)]
     rwkv_warmup_profile_record(RwkvWarmupProfileBucket::FeatureMlp, profile_started);
 
     if SMALL_MODEL {
         run_interleaved(
             &model,
-            &inputs,
+            &module_plans(&model, &inputs),
             &mut inference.warm_up_states,
             &mut x,
             x_query.as_deref_mut(),
             chunk_size,
             query_recurrence,
+            None,
         )?;
     } else if record_predictions {
         for (module_id, module) in model.modules.iter().enumerate() {
@@ -301,13 +405,13 @@ fn warm_up_reviews_bulk_impl(
             let profile_started = rwkv_warmup_profile_start();
             run_module(
                 module,
-                module_id,
-                &inputs,
+                &ModulePlan::build(module_id, module, &inputs),
                 &mut inference.warm_up_states,
                 &mut x,
                 x_query.as_deref_mut(),
                 chunk_size,
                 query_recurrence,
+                None,
             )?;
             #[cfg(test)]
             rwkv_warmup_profile_record(module_profile_bucket(module_id), profile_started);
@@ -319,6 +423,7 @@ fn warm_up_reviews_bulk_impl(
             &mut inference.warm_up_states,
             x,
             chunk_size,
+            None,
         )?;
     }
 
@@ -383,44 +488,31 @@ fn module_profile_bucket(module_id: usize) -> RwkvWarmupProfileBucket {
     }
 }
 
+fn module_plans(model: &SrsModel, inputs: &[ReviewInput]) -> Vec<ModulePlan> {
+    model
+        .modules
+        .par_iter()
+        .enumerate()
+        .map(|(id, module)| ModulePlan::build(id, module, inputs))
+        .collect()
+}
+
 /// Preserve a separate layer-zero value residual for each interleaved stream.
 #[allow(clippy::too_many_arguments)]
 fn run_interleaved(
     model: &SrsModel,
-    inputs: &[ReviewInput],
+    plans: &[ModulePlan],
     states: &mut ReviewStateMaps,
     x: &mut [f32],
     mut x_query: Option<&mut [f32]>,
     chunk_size: usize,
     query_recurrence: QueryRecurrence,
+    outputs: Option<&[bool]>,
 ) -> io::Result<()> {
-    let rows = inputs.len();
-    let plans: Vec<_> = model
-        .modules
+    let rows = x.len() / D_MODEL;
+    let mut layers: Vec<_> = plans
         .iter()
-        .enumerate()
-        .map(|(id, module)| {
-            let mut plan = ModulePlan::build(id, inputs);
-            plan.precision = module.precision;
-            plan
-        })
-        .collect();
-    let mut layers: Vec<Vec<Vec<LayerState>>> = plans
-        .iter()
-        .enumerate()
-        .map(|(id, plan)| {
-            plan.streams
-                .iter()
-                .map(|stream| {
-                    layer_states(
-                        stream
-                            .key
-                            .and_then(|key| take_stream_state(states, id, key)),
-                        model.modules[id].layers.len(),
-                    )
-                })
-                .collect::<io::Result<Vec<_>>>()
-        })
+        .map(|plan| plan.take_layers(states))
         .collect::<io::Result<_>>()?;
     let mut v0: [Vec<f32>; 5] = std::array::from_fn(|_| vec![0.0; rows * D_MODEL]);
     let mut v0_query: [Option<Vec<f32>>; 5] =
@@ -430,6 +522,7 @@ fn run_interleaved(
             layer: &model.modules[id].layers[layer_id],
             layer_id,
             plan: &plans[id],
+            outputs: outputs.filter(|_| model.layer_plan.steps.last() == Some(&(id, layer_id))),
             stream_layers: &mut layers[id],
             rows,
             chunk_size,
@@ -439,25 +532,8 @@ fn run_interleaved(
             v0_query: v0_query[id].as_deref_mut(),
             query_recurrence,
         });
-        if layer_id + 1 == model.modules[id].layers.len() {
-            for (stream, layers) in plans[id]
-                .streams
-                .iter()
-                .zip(std::mem::take(&mut layers[id]))
-            {
-                if let Some(key) = stream.key {
-                    put_stream_state(
-                        states,
-                        id,
-                        key,
-                        ModuleState {
-                            layers,
-                            packed: None,
-                        }
-                        .compact(model.modules[id].precision),
-                    );
-                }
-            }
+        if layer_id + 1 == plans[id].layer_count {
+            plans[id].store_layers(states, std::mem::take(&mut layers[id]));
             v0[id] = Vec::new();
             v0_query[id] = None;
         }
@@ -465,15 +541,33 @@ fn run_interleaved(
     Ok(())
 }
 
-fn feature_mlp_rows(model: &SrsModel, features: &[f32], rows: usize) -> Vec<f32> {
+/// Apply the same feature encoder as `SrsModel::feature_mlp` in row blocks,
+/// keeping each projection's exact accumulation order.
+fn feature_mlp_rows(model: &SrsModel, mut features: Vec<f32>) -> Vec<f32> {
     let width = model.features_0.input;
-    debug_assert_eq!(features.len(), rows * width);
-    let mut out = vec![0.0; rows * D_MODEL];
-    out.par_chunks_mut(D_MODEL)
-        .enumerate()
-        .for_each(|(row_index, out_row)| {
-            let features = &features[row_index * width..(row_index + 1) * width];
-            out_row.copy_from_slice(&model.feature_mlp(features));
+    for input in features.chunks_exact_mut(width) {
+        model.zero_unused_features(input);
+    }
+    project_features(model, &features)
+}
+
+fn project_features(model: &SrsModel, features: &[f32]) -> Vec<f32> {
+    let width = model.features_0.input;
+    debug_assert!(features.len().is_multiple_of(width));
+    let mut out = vec![0.0; features.len() / width * D_MODEL];
+    out.par_chunks_mut(LINEAR_BLOCK_ROWS * D_MODEL)
+        .zip_eq(features.par_chunks(LINEAR_BLOCK_ROWS * width))
+        .for_each(|(output, inputs)| {
+            let rows = output.len() / D_MODEL;
+            let mut hidden = vec![0.0; rows * HEAD_DIM];
+            let mut normalized = vec![0.0; rows * HEAD_DIM];
+            model.features_0.apply_block_into(inputs, &mut hidden, rows);
+            silu_in_place(&mut hidden);
+            model
+                .features_norm
+                .apply_batch_into(&hidden, &mut normalized);
+            model.features_3.apply_block_into(&normalized, output, rows);
+            silu_in_place(output);
         });
     out
 }
@@ -492,6 +586,7 @@ fn run_state_only_module_wavefront(
     states: &mut ReviewStateMaps,
     mut x: Vec<f32>,
     chunk_size: usize,
+    outputs: Option<&[bool]>,
 ) -> io::Result<Vec<f32>> {
     debug_assert_eq!(model.modules.len(), 5);
     let chunk_size = chunk_size.max(1);
@@ -532,13 +627,19 @@ fn run_state_only_module_wavefront(
                 let profile_started = rwkv_warmup_profile_start();
                 if let Err(err) = run_module(
                     &model.modules[module_id],
-                    module_id,
-                    &inputs[input_start..input_end],
+                    &ModulePlan::build(
+                        module_id,
+                        &model.modules[module_id],
+                        &inputs[input_start..input_end],
+                    ),
                     &mut module_states,
                     &mut chunk,
                     None,
                     chunk_size,
                     QueryRecurrence::Exact,
+                    outputs
+                        .filter(|_| module_id + 1 == model.modules.len())
+                        .map(|mask| &mask[input_start..input_end]),
                 ) {
                     failure
                         .lock()
@@ -649,6 +750,8 @@ struct StreamPlan {
 }
 
 struct ModulePlan {
+    module_id: usize,
+    layer_count: usize,
     precision: StatePrecision,
     streams: Vec<StreamPlan>,
     stream_of_row: Vec<u32>,
@@ -656,7 +759,7 @@ struct ModulePlan {
 }
 
 impl ModulePlan {
-    fn build(module_id: usize, inputs: &[ReviewInput]) -> Self {
+    fn build(module_id: usize, module: &RwkvModule, inputs: &[ReviewInput]) -> Self {
         let mut streams: Vec<StreamPlan> = Vec::new();
         let mut stream_of_row = Vec::with_capacity(inputs.len());
         let mut prev_row = Vec::with_capacity(inputs.len());
@@ -687,15 +790,62 @@ impl ModulePlan {
             }
         }
         Self {
-            precision: StatePrecision::F32,
+            module_id,
+            layer_count: module.layers.len(),
+            precision: module.precision,
             streams,
             stream_of_row,
             prev_row,
         }
     }
+
+    fn validate(&self, states: &ReviewStateMaps) -> io::Result<()> {
+        self.streams
+            .par_iter()
+            .filter_map(|s| s.key)
+            .try_for_each(|key| validate_stream(states, self.module_id, key))
+    }
+
+    // Keep access to the state maps serial. Individual streams can decode
+    // and compact independently, in the same order as the plan.
+    fn take_layers(&self, states: &mut ReviewStateMaps) -> io::Result<Vec<Vec<LayerState>>> {
+        let initial: Vec<_> = self
+            .streams
+            .iter()
+            .map(|stream| {
+                stream
+                    .key
+                    .and_then(|key| take_stream_state(states, self.module_id, key))
+            })
+            .collect();
+        initial
+            .into_par_iter()
+            .map(|state| layer_states(state, self.layer_count, self.precision))
+            .collect()
+    }
+
+    fn store_layers(&self, states: &mut ReviewStateMaps, layers: Vec<Vec<LayerState>>) {
+        let compacted: Vec<_> = self
+            .streams
+            .par_iter()
+            .zip_eq(layers)
+            .filter_map(|(stream, layers)| {
+                let key = stream.key?;
+                let state = ModuleState {
+                    layers,
+                    packed: None,
+                }
+                .compact(self.precision);
+                Some((key, state))
+            })
+            .collect();
+        for (key, state) in compacted {
+            put_stream_state(states, self.module_id, key, state);
+        }
+    }
 }
 
-/// Decodes every stored state a replay will read before anything changes, so
+/// Checks every stored state a replay will read before anything changes, so
 /// a state that cannot be decoded fails the call without advancing features
 /// or states. The caller then discards the cache and replays from scratch.
 fn validate_stream_states<'a>(
@@ -711,29 +861,38 @@ fn validate_stream_states<'a>(
             if !seen.insert(key) {
                 continue;
             }
-            let state = match module_id {
-                0 => states.card.get(&key),
-                1 => states.deck.get(&key),
-                2 => states.note.get(&key),
-                3 => states.preset.get(&key),
-                _ => states.global.as_ref(),
-            };
-            if let Some(state) = state {
-                state.try_decoded().map_err(|err| {
-                    io::Error::new(
-                        err.kind(),
-                        format!("{err} (RWKV module {module_id} state of id {key})"),
-                    )
-                })?;
-            }
+            validate_stream(states, module_id, key)?;
         }
     }
     Ok(())
 }
 
-fn layer_states(initial: Option<ModuleState>, layer_count: usize) -> io::Result<Vec<LayerState>> {
+fn validate_stream(states: &ReviewStateMaps, module_id: usize, key: i64) -> io::Result<()> {
+    let state = match module_id {
+        0 => states.card.get(&key),
+        1 => states.deck.get(&key),
+        2 => states.note.get(&key),
+        3 => states.preset.get(&key),
+        _ => states.global.as_ref(),
+    };
+    if let Some(state) = state {
+        state.validate_for_replay().map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!("{err} (RWKV module {module_id} state of id {key})"),
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn layer_states(
+    initial: Option<ModuleState>,
+    layer_count: usize,
+    precision: StatePrecision,
+) -> io::Result<Vec<LayerState>> {
     let mut layers = match initial {
-        Some(state) => state.try_into_decoded()?.layers,
+        Some(state) => state.into_replay_layers(precision)?,
         None => Vec::new(),
     };
     layers.truncate(layer_count);
@@ -749,29 +908,16 @@ fn layer_states(initial: Option<ModuleState>, layer_count: usize) -> io::Result<
 #[allow(clippy::too_many_arguments)]
 fn run_module(
     module: &RwkvModule,
-    module_id: usize,
-    inputs: &[ReviewInput],
+    plan: &ModulePlan,
     states: &mut ReviewStateMaps,
     x: &mut [f32],
     mut x_query: Option<&mut [f32]>,
     chunk_size: usize,
     query_recurrence: QueryRecurrence,
+    outputs: Option<&[bool]>,
 ) -> io::Result<()> {
-    let rows = inputs.len();
-    let mut plan = ModulePlan::build(module_id, inputs);
-    plan.precision = module.precision;
-    let layer_count = module.layers.len();
-
-    let mut stream_layers: Vec<Vec<LayerState>> = plan
-        .streams
-        .iter()
-        .map(|stream| {
-            let initial = stream
-                .key
-                .and_then(|key| take_stream_state(states, module_id, key));
-            layer_states(initial, layer_count)
-        })
-        .collect::<io::Result<_>>()?;
+    let rows = x.len() / D_MODEL;
+    let mut stream_layers = plan.take_layers(states)?;
 
     let mut v0 = vec![0.0; rows * D_MODEL];
     let mut v0_query = x_query.as_ref().map(|_| vec![0.0; rows * D_MODEL]);
@@ -780,7 +926,8 @@ fn run_module(
         run_layer_chunks(LayerChunks {
             layer,
             layer_id,
-            plan: &plan,
+            plan,
+            outputs: outputs.filter(|_| layer_id + 1 == module.layers.len()),
             stream_layers: &mut stream_layers,
             rows,
             chunk_size,
@@ -792,20 +939,7 @@ fn run_module(
         });
     }
 
-    for (stream, layers) in plan.streams.iter().zip(stream_layers) {
-        if let Some(key) = stream.key {
-            put_stream_state(
-                states,
-                module_id,
-                key,
-                ModuleState {
-                    layers,
-                    packed: None,
-                }
-                .compact(module.precision),
-            );
-        }
-    }
+    plan.store_layers(states, stream_layers);
     Ok(())
 }
 
@@ -821,6 +955,7 @@ struct LayerChunks<'a> {
     x_query: Option<&'a mut [f32]>,
     v0_query: Option<&'a mut [f32]>,
     query_recurrence: QueryRecurrence,
+    outputs: Option<&'a [bool]>,
 }
 
 fn run_layer_chunks(chunks: LayerChunks<'_>) {
@@ -836,6 +971,7 @@ fn run_layer_chunks(chunks: LayerChunks<'_>) {
         mut x_query,
         mut v0_query,
         query_recurrence,
+        outputs,
     } = chunks;
 
     let mut time_shifts = initial_time_shifts(stream_layers, layer_id);
@@ -843,6 +979,7 @@ fn run_layer_chunks(chunks: LayerChunks<'_>) {
     let mut current = Some(prepare_layer_time_stage(LayerTimeStageInput {
         layer,
         plan,
+        outputs,
         time_shifts: &time_shifts,
         chunk_start,
         chunk_rows: chunk_size.min(rows),
@@ -862,33 +999,38 @@ fn run_layer_chunks(chunks: LayerChunks<'_>) {
         let chunk_end = (chunk_start + chunk_size).min(rows);
         let chunk_layout = ChunkStreamLayout::build(plan, chunk_start, chunk_end);
         let stage = current.take().expect("prepared layer stage");
-        update_time_shifts_for_chunk(&mut time_shifts, &chunk_layout, &stage.x_norm);
-
         let next_chunk_start = chunk_end;
         if next_chunk_start < rows {
+            update_time_shifts_for_chunk(&mut time_shifts, &chunk_layout, &stage.x_norm);
             let next_chunk_end = (next_chunk_start + chunk_size).min(rows);
             let next_chunk_rows = next_chunk_end - next_chunk_start;
-            let next_time_shifts = time_shifts.clone();
-            let x_next = x[next_chunk_start * D_MODEL..next_chunk_end * D_MODEL].to_vec();
-            let v0_next = v0[next_chunk_start * D_MODEL..next_chunk_end * D_MODEL].to_vec();
-            let x_query_next = x_query.as_deref().map(|x_query| {
-                x_query[next_chunk_start * D_MODEL..next_chunk_end * D_MODEL].to_vec()
-            });
-            let v0_query_next = v0_query.as_deref().map(|v0_query| {
-                v0_query[next_chunk_start * D_MODEL..next_chunk_end * D_MODEL].to_vec()
-            });
+            // Finishing the current chunk writes only the prefix. The next
+            // chunk can read its own activations directly while that runs.
+            let start = next_chunk_start * D_MODEL;
+            let end = next_chunk_end * D_MODEL;
+            let (x_current, x_next) = x[..end].split_at_mut(start);
+            let (v0_current, v0_next) = v0[..end].split_at_mut(start);
+            let (query_current, query_next) = x_query
+                .as_deref_mut()
+                .map(|buf| buf[..end].split_at_mut(start))
+                .unzip();
+            let (v0_query_current, v0_query_next) = v0_query
+                .as_deref_mut()
+                .map(|buf| buf[..end].split_at_mut(start))
+                .unzip();
 
             let (next, ()) = rayon::join(
                 || {
                     prepare_layer_time_stage(LayerTimeStageInput {
                         layer,
                         plan,
-                        time_shifts: &next_time_shifts,
+                        outputs,
+                        time_shifts: &time_shifts,
                         chunk_start: next_chunk_start,
                         chunk_rows: next_chunk_rows,
-                        x_snapshot: &x_next,
-                        v0_snapshot: &v0_next,
-                        x_query_snapshot: x_query_next.as_deref(),
+                        x_snapshot: x_next,
+                        v0_snapshot: v0_next,
+                        x_query_snapshot: query_next.as_deref(),
                         v0_query_snapshot: v0_query_next.as_deref(),
                         approximate_query_projections: query_recurrence.fast(),
                         query_after: query_recurrence.after(),
@@ -902,11 +1044,12 @@ fn run_layer_chunks(chunks: LayerChunks<'_>) {
                         stream_layers,
                         chunk_layout: &chunk_layout,
                         stage,
-                        x,
-                        v0,
-                        x_query: x_query.as_deref_mut(),
-                        v0_query: v0_query.as_deref_mut(),
+                        x: x_current,
+                        v0: v0_current,
+                        x_query: query_current,
+                        v0_query: v0_query_current,
                         query_recurrence,
+                        outputs,
                     });
                 },
             );
@@ -924,6 +1067,7 @@ fn run_layer_chunks(chunks: LayerChunks<'_>) {
                 x_query: x_query.as_deref_mut(),
                 v0_query: v0_query.as_deref_mut(),
                 query_recurrence,
+                outputs,
             });
         }
 
@@ -974,6 +1118,7 @@ struct LayerTimeStage {
 struct LayerTimeStageInput<'a> {
     layer: &'a RwkvLayer,
     plan: &'a ModulePlan,
+    outputs: Option<&'a [bool]>,
     time_shifts: &'a [Option<Vec<f32>>],
     chunk_start: usize,
     chunk_rows: usize,
@@ -990,6 +1135,7 @@ fn prepare_layer_time_stage(input: LayerTimeStageInput<'_>) -> LayerTimeStage {
         layer,
         plan,
         time_shifts,
+        outputs,
         chunk_start,
         chunk_rows,
         x_snapshot,
@@ -1014,6 +1160,25 @@ fn prepare_layer_time_stage(input: LayerTimeStageInput<'_>) -> LayerTimeStage {
         )
     };
 
+    // Only the final layer can skip readouts. With a channel mixer each
+    // selected row also consumes its predecessor, and the final row of
+    // every stream must carry its shift to the next chunk.
+    let readout = outputs.map(|outputs| {
+        let mask = &outputs[chunk_start..chunk_start + chunk_rows];
+        if layer.channel_mixer.is_none() {
+            return mask.to_vec();
+        }
+        let mut needed = vec![true; chunk_rows];
+        for (index, prev) in plan.prev_row[chunk_start..chunk_start + chunk_rows]
+            .iter()
+            .enumerate()
+        {
+            if let Some(prev) = prev.and_then(|row| (row as usize).checked_sub(chunk_start)) {
+                needed[prev] = mask[prev] || mask[index];
+            }
+        }
+        needed
+    });
     let answer_parts = || {
         time_parts(
             mixer,
@@ -1024,6 +1189,7 @@ fn prepare_layer_time_stage(input: LayerTimeStageInput<'_>) -> LayerTimeStage {
             &x_norm,
             &x_norm,
             v0_snapshot,
+            readout,
             false,
             false,
         )
@@ -1039,6 +1205,7 @@ fn prepare_layer_time_stage(input: LayerTimeStageInput<'_>) -> LayerTimeStage {
                 x_norm_query,
                 &x_norm,
                 v0_query_snapshot.expect("query v0 buffer"),
+                None,
                 approximate_query_projections,
                 query_after,
             )
@@ -1069,6 +1236,67 @@ struct LayerTimeStageOutput<'a> {
     x_query: Option<&'a mut [f32]>,
     v0_query: Option<&'a mut [f32]>,
     query_recurrence: QueryRecurrence,
+    outputs: Option<&'a [bool]>,
+}
+
+/// A long deck, preset or global stream can otherwise leave the other
+/// workers idle. Each head owns disjoint matrix rows, so the four sweeps
+/// preserve the exact single-timestep recurrence without synchronizing
+/// between reviews. The projections consume the results in review order.
+fn sweep_heads(
+    parts: &BulkTimeMixParts,
+    rows: &[u32],
+    chunk_start: usize,
+    matrix: &mut [f32],
+    scratch: &mut [f32],
+    out: &mut [f32],
+) {
+    const AREA: usize = HEAD_SIZE * HEAD_SIZE;
+    let [r, k, v, w, a, key] = [
+        &parts.r,
+        &parts.k,
+        &parts.v,
+        &parts.w,
+        &parts.a,
+        &parts.k_deformed,
+    ]
+    .map(|values| values.as_chunks::<HEAD_SIZE>().0);
+    let by_head = out.as_chunks_mut::<HEAD_SIZE>().0;
+    matrix
+        .as_chunks_mut::<AREA>()
+        .0
+        .par_iter_mut()
+        .zip_eq(scratch.as_chunks_mut::<AREA>().0.par_iter_mut())
+        .zip_eq(by_head.par_chunks_mut(rows.len()))
+        .enumerate()
+        .for_each(|(head, ((current, next), outputs))| {
+            let (mut current, mut next) = (current, next);
+            for (&row, dest) in rows.iter().zip(outputs) {
+                let i = (row as usize - chunk_start) * HEADS + head;
+                let step = if parts.needs_readout(row as usize - chunk_start) {
+                    single_timestep_head::<true>
+                } else {
+                    single_timestep_head::<false>
+                };
+                step(
+                    &r[i], &k[i], &v[i], &w[i], &a[i], &key[i], current, dest, next,
+                );
+                std::mem::swap(&mut current, &mut next);
+            }
+            // After an odd number of swaps, next points at the original buffer.
+            if !rows.len().is_multiple_of(2) {
+                next.copy_from_slice(current);
+            }
+        });
+}
+
+// Fold the transpose into the normal scatter back to review order.
+fn gather_heads(by_head: &[f32], position: usize, dest: &mut [f32]) {
+    let rows = by_head.len() / D_MODEL;
+    for (head, target) in dest.chunks_exact_mut(HEAD_SIZE).enumerate() {
+        let start = (head * rows + position) * HEAD_SIZE;
+        target.copy_from_slice(&by_head[start..start + HEAD_SIZE]);
+    }
 }
 
 fn finish_layer_time_stage(output: LayerTimeStageOutput<'_>) {
@@ -1084,6 +1312,7 @@ fn finish_layer_time_stage(output: LayerTimeStageOutput<'_>) {
         mut x_query,
         v0_query,
         query_recurrence,
+        outputs,
     } = output;
     let LayerTimeStage {
         chunk_start,
@@ -1132,47 +1361,83 @@ fn finish_layer_time_stage(output: LayerTimeStageOutput<'_>) {
             std::cmp::Reverse(chunk_layout.rows_by_stream[stream_index].len())
         });
     }
-    let stream_count = stream_layers.len();
     let mut slots: Vec<Option<&mut Vec<LayerState>>> = stream_layers.iter_mut().map(Some).collect();
-    let mut groups: Vec<Vec<(usize, &mut Vec<LayerState>)>> = order
-        .chunks(group_size)
-        .map(|group| {
-            group
-                .iter()
-                .map(|&stream_index| {
-                    let layers = slots[stream_index].take().expect("stream in one group");
-                    (stream_index, layers)
-                })
-                .collect()
+    let mut streams: Vec<_> = order
+        .into_iter()
+        .map(|index| {
+            let layers = slots[index].take().expect("stream in one group");
+            (index, layers)
         })
         .collect();
     drop(slots);
-    let group_outs: Vec<_> = groups
-        .par_iter_mut()
-        .map(|group| {
+    let group_outs: Vec<_> = streams
+        .par_chunks_mut(group_size)
+        // Each Rayon job can reuse the buffers of one group. They never
+        // outlive this stage or grow with the number of cards in the plan.
+        .map_init(Vec::<Vec<f32>>::new, |buffers, group| {
             struct Sweep<'s> {
                 stream_index: usize,
                 rows: &'s [u32],
                 layer_state: &'s mut LayerState,
                 matrix: Vec<f32>,
                 packed_matrix: Option<precision::PackedMatrix>,
+                factors: lowrank::ReplayFactors,
                 next_matrix: Vec<f32>,
                 query_next_matrix: Vec<f32>,
                 outs: Vec<f32>,
                 outs_query: Vec<f32>,
+            }
+            impl Sweep<'_> {
+                fn write<'a>(
+                    &'a mut self,
+                    position: usize,
+                    values: &'a [f32],
+                    chunk_start: usize,
+                    query_after: bool,
+                ) -> precision::WrittenMatrix<'a> {
+                    let current = self.rows[position];
+                    // A later sweep can restore the packed product on demand.
+                    let last = position + 1 == self.rows.len();
+                    precision::WrittenMatrix {
+                        v: row(values, current as usize - chunk_start),
+                        values: &mut self.matrix,
+                        packed: &mut self.packed_matrix,
+                        previous: &self.next_matrix,
+                        factors: Some(&mut self.factors),
+                        pack: last,
+                        reconstruct: query_after || !last,
+                    }
+                }
             }
             let mut sweeps: Vec<Sweep<'_>> = group
                 .iter_mut()
                 .map(|(stream_index, layers)| {
                     let stream_rows = chunk_layout.rows_by_stream[*stream_index];
                     let layer_state = &mut layers[layer_id];
+                    let mut buffer = || {
+                        buffers
+                            .pop()
+                            .unwrap_or_else(|| vec![0.0; HEADS * HEAD_SIZE * HEAD_SIZE])
+                    };
                     let (matrix, packed_matrix) = match layer_state.time.take() {
-                        // A low-rank write needs the previous write's factors.
-                        Some(time) => (
-                            time.matrix,
-                            time.packed_matrix.filter(|_| plan.precision.is_lowrank()),
-                        ),
-                        None => (vec![0.0; HEADS * HEAD_SIZE * HEAD_SIZE], None),
+                        Some(mut time) => {
+                            if time.matrix.is_empty() {
+                                time.matrix = buffer();
+                                time.packed_matrix
+                                    .as_ref()
+                                    .expect("deferred matrix")
+                                    .restore_for_replay(&mut time.matrix);
+                            }
+                            (
+                                time.matrix,
+                                time.packed_matrix.filter(|_| plan.precision.is_lowrank()),
+                            )
+                        }
+                        None => {
+                            let mut matrix = buffer();
+                            matrix.fill(0.0);
+                            (matrix, None)
+                        }
                     };
                     Sweep {
                         stream_index: *stream_index,
@@ -1180,14 +1445,15 @@ fn finish_layer_time_stage(output: LayerTimeStageOutput<'_>) {
                         layer_state,
                         matrix,
                         packed_matrix,
+                        factors: lowrank::ReplayFactors::default(),
                         // Separate source/destination matrices let the
                         // recurrence kernel vectorize, while swapping reuses
                         // both allocations per stream.
-                        next_matrix: vec![0.0; HEADS * HEAD_SIZE * HEAD_SIZE],
+                        next_matrix: buffer(),
                         query_next_matrix: if parts_query.is_some()
                             && matches!(query_recurrence, QueryRecurrence::Exact)
                         {
-                            vec![0.0; HEADS * HEAD_SIZE * HEAD_SIZE]
+                            buffer()
                         } else {
                             Vec::new()
                         },
@@ -1200,11 +1466,24 @@ fn finish_layer_time_stage(output: LayerTimeStageOutput<'_>) {
                     }
                 })
                 .collect();
-            let steps = sweeps
-                .iter()
-                .map(|sweep| sweep.rows.len())
-                .max()
-                .unwrap_or(0);
+            let mut steps = sweeps.iter().map(|s| s.rows.len()).max().unwrap_or(0);
+            let by_head = plan.precision == StatePrecision::F32
+                && parts_query.is_none()
+                && steps >= 1024
+                && rayon::current_num_threads() >= HEADS;
+            if by_head {
+                // Uncompressed streams have one sweep per group.
+                let sweep = &mut sweeps[0];
+                sweep_heads(
+                    &parts,
+                    sweep.rows,
+                    chunk_start,
+                    &mut sweep.matrix,
+                    &mut sweep.next_matrix,
+                    &mut sweep.outs,
+                );
+                steps = 0;
+            }
             for position in 0..steps {
                 for sweep in sweeps
                     .iter_mut()
@@ -1218,7 +1497,7 @@ fn finish_layer_time_stage(output: LayerTimeStageOutput<'_>) {
                         let out_query =
                             &mut sweep.outs_query[position * D_MODEL..(position + 1) * D_MODEL];
                         match query_recurrence {
-                            QueryRecurrence::Exact => single_timestep_into(
+                            QueryRecurrence::Exact => single_timestep_into::<true>(
                                 row(&parts_query.r, index),
                                 row(&parts_query.k, index),
                                 row(&parts_query.v, index),
@@ -1243,7 +1522,12 @@ fn finish_layer_time_stage(output: LayerTimeStageOutput<'_>) {
                             }
                         }
                     }
-                    single_timestep_into(
+                    let step = if parts.needs_readout(index) {
+                        single_timestep_into::<true>
+                    } else {
+                        single_timestep_into::<false>
+                    };
+                    step(
                         row(&parts.r, index),
                         row(&parts.k, index),
                         row(&parts.v, index),
@@ -1256,25 +1540,22 @@ fn finish_layer_time_stage(output: LayerTimeStageOutput<'_>) {
                     );
                     std::mem::swap(&mut sweep.matrix, &mut sweep.next_matrix);
                 }
+                let query_after = query_recurrence.after();
+                if plan.precision == StatePrecision::F32 && !query_after {
+                    continue;
+                }
                 if let [sweep] = sweeps.as_mut_slice() {
-                    // One stream: no batch to build.
-                    let index = sweep.rows[position] as usize - chunk_start;
-                    plan.precision.round_written_matrix(
-                        &mut sweep.matrix,
-                        &mut sweep.packed_matrix,
-                        &sweep.next_matrix,
-                        row(&parts.v, index),
-                    );
+                    plan.precision.round_written_matrices(&mut [sweep.write(
+                        position,
+                        &parts.v,
+                        chunk_start,
+                        query_after,
+                    )]);
                 } else {
-                    let mut writes: Vec<precision::WrittenMatrix<'_>> = sweeps
+                    let mut writes: Vec<_> = sweeps
                         .iter_mut()
                         .filter(|sweep| position < sweep.rows.len())
-                        .map(|sweep| precision::WrittenMatrix {
-                            v: row(&parts.v, sweep.rows[position] as usize - chunk_start),
-                            values: &mut sweep.matrix,
-                            packed: &mut sweep.packed_matrix,
-                            previous: &sweep.next_matrix,
-                        })
+                        .map(|sweep| sweep.write(position, &parts.v, chunk_start, query_after))
                         .collect();
                     plan.precision.round_written_matrices(&mut writes);
                 }
@@ -1305,7 +1586,18 @@ fn finish_layer_time_stage(output: LayerTimeStageOutput<'_>) {
             }
             sweeps
                 .into_iter()
-                .map(|sweep| {
+                .map(|mut sweep| {
+                    buffers.push(sweep.next_matrix);
+                    if !sweep.query_next_matrix.is_empty() {
+                        buffers.push(sweep.query_next_matrix);
+                    }
+                    if plan.precision.is_lowrank() {
+                        debug_assert!(sweep.packed_matrix.is_some());
+                        buffers.push(std::mem::take(&mut sweep.matrix));
+                    }
+                    // An input already in dense form can contribute an extra
+                    // allocation. Keep at most current, next and query per lane.
+                    buffers.truncate(3 * group_size);
                     if plan.streams[sweep.stream_index].key.is_some() {
                         let last = *sweep.rows.last().unwrap() as usize - chunk_start;
                         sweep.layer_state.time = Some(TimeState {
@@ -1314,26 +1606,22 @@ fn finish_layer_time_stage(output: LayerTimeStageOutput<'_>) {
                             packed_matrix: sweep.packed_matrix,
                         });
                     }
-                    (sweep.stream_index, sweep.outs, sweep.outs_query)
+                    (sweep.stream_index, sweep.outs, sweep.outs_query, by_head)
                 })
                 .collect::<Vec<_>>()
         })
         .collect();
-    drop(groups);
-    let mut sweep_outs: Vec<Option<(Vec<f32>, Vec<f32>)>> = Vec::with_capacity(stream_count);
-    sweep_outs.resize_with(stream_count, || None);
-    for (stream_index, outs, outs_query) in group_outs.into_iter().flatten() {
-        sweep_outs[stream_index] = Some((outs, outs_query));
-    }
-    for &stream_index in &chunk_layout.streams {
-        let Some((outs, outs_query)) = &sweep_outs[stream_index] else {
-            continue;
-        };
+    drop(streams);
+    for (stream_index, outs, outs_query, by_head) in group_outs.into_iter().flatten() {
         for (position, &stream_row) in chunk_layout.rows_by_stream[stream_index].iter().enumerate()
         {
             let index = stream_row as usize - chunk_start;
-            recurrence[index * D_MODEL..(index + 1) * D_MODEL]
-                .copy_from_slice(&outs[position * D_MODEL..(position + 1) * D_MODEL]);
+            let dest = &mut recurrence[index * D_MODEL..(index + 1) * D_MODEL];
+            if by_head {
+                gather_heads(&outs, position, dest);
+            } else {
+                dest.copy_from_slice(row(&outs, position));
+            }
             if let Some(recurrence_query) = &mut recurrence_query {
                 recurrence_query[index * D_MODEL..(index + 1) * D_MODEL]
                     .copy_from_slice(&outs_query[position * D_MODEL..(position + 1) * D_MODEL]);
@@ -1341,6 +1629,7 @@ fn finish_layer_time_stage(output: LayerTimeStageOutput<'_>) {
         }
     }
 
+    let outputs = outputs.map(|mask| &mask[chunk_start..chunk_start + chunk_rows]);
     // Time mixer, pointwise post-recurrence stage.
     let time_out = time_outputs(
         mixer,
@@ -1350,6 +1639,7 @@ fn finish_layer_time_stage(output: LayerTimeStageOutput<'_>) {
         chunk_start,
         chunk_rows,
         false,
+        parts.readout.as_deref(),
     );
     let time_out_query = parts_query.as_ref().map(|parts_query| {
         time_outputs(
@@ -1360,6 +1650,7 @@ fn finish_layer_time_stage(output: LayerTimeStageOutput<'_>) {
             chunk_start,
             chunk_rows,
             query_recurrence.fast(),
+            None,
         )
     });
 
@@ -1391,6 +1682,7 @@ fn finish_layer_time_stage(output: LayerTimeStageOutput<'_>) {
         x,
         false,
         false,
+        outputs,
     );
     if let Some(cm_norm_query) = &cm_norm_query {
         channel_outputs(
@@ -1406,6 +1698,7 @@ fn finish_layer_time_stage(output: LayerTimeStageOutput<'_>) {
             x_query.take().expect("query trunk"),
             query_recurrence.fast(),
             query_recurrence.after(),
+            None,
         );
     }
 
@@ -1420,16 +1713,16 @@ fn finish_layer_time_stage(output: LayerTimeStageOutput<'_>) {
 }
 
 fn initial_time_shifts(
-    stream_layers: &[Vec<LayerState>],
+    stream_layers: &mut [Vec<LayerState>],
     layer_id: usize,
 ) -> Vec<Option<Vec<f32>>> {
     stream_layers
-        .iter()
+        .iter_mut()
         .map(|layers| {
             layers[layer_id]
                 .time
-                .as_ref()
-                .map(|time| time.x_shift.clone())
+                .as_mut()
+                .map(|time| std::mem::take(&mut time.x_shift))
         })
         .collect()
 }
@@ -1449,24 +1742,21 @@ fn update_time_shifts_for_chunk(
     }
 }
 
-fn normed_rows(norm: &Norm, buffer: &[f32], chunk_start: usize, chunk_rows: usize) -> Vec<f32> {
-    let mut out = vec![0.0; chunk_rows * D_MODEL];
-    out.par_chunks_mut(D_MODEL)
-        .enumerate()
-        .for_each(|(index, out_row)| {
-            norm.apply_into(row(buffer, chunk_start + index), out_row);
-        });
-    out
-}
-
 fn normed_rows_from(norm: &Norm, buffer: &[f32], chunk_rows: usize) -> Vec<f32> {
-    normed_rows(norm, buffer, 0, chunk_rows)
+    let block = LINEAR_BLOCK_ROWS * D_MODEL;
+    let mut out = vec![0.0; chunk_rows * D_MODEL];
+    out.par_chunks_mut(block)
+        .zip_eq(buffer.par_chunks(block))
+        .for_each(|(output, input)| norm.apply_batch_into(input, output));
+    out
 }
 
 /// Per-chunk struct-of-arrays buffers for the time mixer's pre-recurrence
 /// parts. Each field holds `rows * D_MODEL` values, row-major, so the blocked
 /// projection kernels can write rows contiguously.
 struct BulkTimeMixParts {
+    // All rows update the matrix. Only these rows need r, g and the output dot product.
+    readout: Option<Vec<bool>>,
     r: Vec<f32>,
     k: Vec<f32>,
     v: Vec<f32>,
@@ -1478,8 +1768,13 @@ struct BulkTimeMixParts {
 }
 
 impl BulkTimeMixParts {
+    fn needs_readout(&self, index: usize) -> bool {
+        self.readout.as_ref().is_none_or(|mask| mask[index])
+    }
+
     fn zeroed(rows: usize) -> Self {
         Self {
+            readout: None,
             r: vec![0.0; rows * D_MODEL],
             k: vec![0.0; rows * D_MODEL],
             v: vec![0.0; rows * D_MODEL],
@@ -1559,6 +1854,7 @@ fn time_parts(
     x_norm: &[f32],
     x_norm_answer: &[f32],
     v0: &[f32],
+    readout: Option<Vec<bool>>,
     approximate_projections: bool,
     query_after: bool,
 ) -> BulkTimeMixParts {
@@ -1586,6 +1882,7 @@ fn time_parts(
                     x_norm,
                     x_norm_answer,
                     v0,
+                    readout.as_deref(),
                     approximate_projections,
                     query_after,
                     PartsBlockMut {
@@ -1601,6 +1898,7 @@ fn time_parts(
                 );
             },
         );
+    parts.readout = readout;
     parts
 }
 
@@ -1618,6 +1916,7 @@ fn time_parts_block(
     x_norm: &[f32],
     x_norm_answer: &[f32],
     v0: &[f32],
+    readout: Option<&[bool]>,
     approximate_projections: bool,
     query_after: bool,
     block: PartsBlockMut<'_>,
@@ -1663,26 +1962,62 @@ fn time_parts_block(
             *shift = compact_shift(plan, chunk_start + block_start + index, shift, rounded);
         }
     }
-    let fill_mixed = |mix_id: usize, mixed: &mut [f32]| {
-        for index in 0..rows {
-            let own = row(x_norm, block_start + index);
-            fill_time_mixed(
-                &mixer.rkvdag_lerp,
-                mix_id,
-                own,
-                shifts[index],
-                &mut mixed[index * D_MODEL..(index + 1) * D_MODEL],
-            );
-        }
+    let mix = |mix_id: usize, index: usize, out: &mut [f32]| {
+        fill_time_mixed(
+            &mixer.rkvdag_lerp,
+            mix_id,
+            row(x_norm, block_start + index),
+            shifts[index],
+            out,
+        );
     };
-
     let mut mixed = [0.0f32; LINEAR_BLOCK_ROWS * D_MODEL];
     let mixed = &mut mixed[..rows * D_MODEL];
 
-    fill_mixed(0, mixed);
-    mixer
-        .w_r
-        .apply_block_approx_into(mixed, block.r, rows, approximate_projections);
+    // Gather only readout rows into the front of the block. Scatter in
+    // reverse so that a destination cannot overwrite a later source.
+    let mut ids = [0; LINEAR_BLOCK_ROWS];
+    let mut count = rows;
+    if let Some(mask) = readout {
+        count = 0;
+        for index in 0..rows {
+            if mask[block_start + index] {
+                ids[count] = index;
+                count += 1;
+            }
+        }
+    }
+    let fill_mixed = |mix_id, mixed: &mut [f32]| {
+        let compact = mixed.len() != rows * D_MODEL;
+        for (index, dest) in mixed.chunks_exact_mut(D_MODEL).enumerate() {
+            mix(mix_id, if compact { ids[index] } else { index }, dest);
+        }
+    };
+    if count > 0 {
+        let mixed = &mut mixed[..count * D_MODEL];
+        fill_mixed(0, mixed);
+        mixer.w_r.apply_block_approx_into(
+            mixed,
+            &mut block.r[..count * D_MODEL],
+            count,
+            approximate_projections,
+        );
+        fill_mixed(5, mixed);
+        let mut g_hidden = [0.0f32; LINEAR_BLOCK_ROWS * 16];
+        let g_hidden = &mut g_hidden[..count * mixer.lora_a_g.output];
+        mixer.lora_a_g.apply_block_into(mixed, g_hidden, count);
+        sigmoid_in_place(g_hidden);
+        mixer
+            .lora_b_g
+            .apply_block_into(g_hidden, &mut block.g[..count * D_MODEL], count);
+        if count != rows {
+            for (source, &dest) in ids[..count].iter().enumerate().rev() {
+                let range = source * D_MODEL..(source + 1) * D_MODEL;
+                block.r.copy_within(range.clone(), dest * D_MODEL);
+                block.g.copy_within(range, dest * D_MODEL);
+            }
+        }
+    }
 
     fill_mixed(1, mixed);
     mixer
@@ -1724,19 +2059,11 @@ fn time_parts_block(
             {
                 *value = lerp(w_v_value, v0_value, *value);
             }
-            block.next_v0[range].copy_from_slice(v0_row);
         }
     }
 
     fill_mixed(4, mixed);
     mixer.a_lora.apply_sigmoid_block_into(mixed, block.a, rows);
-
-    fill_mixed(5, mixed);
-    let mut g_hidden = [0.0f32; LINEAR_BLOCK_ROWS * 16];
-    let g_hidden = &mut g_hidden[..rows * mixer.lora_a_g.output];
-    mixer.lora_a_g.apply_block_into(mixed, g_hidden, rows);
-    sigmoid_in_place(g_hidden);
-    mixer.lora_b_g.apply_block_into(g_hidden, block.g, rows);
 
     fill_mixed(3, mixed);
     mixer.d_lora.apply_tanh_block_into(mixed, block.w, rows);
@@ -1747,23 +2074,9 @@ fn time_parts_block(
 
     for index in 0..rows {
         let range = index * D_MODEL..(index + 1) * D_MODEL;
-        let k_row = &mut block.k[range.clone()];
-        normalize_heads_in_place(k_row);
-        for head in 0..HEADS {
-            let scale = k_scale[index * HEADS + head];
-            for i in 0..HEAD_SIZE {
-                k_row[head * HEAD_SIZE + i] *= scale;
-            }
-        }
-
-        let v_row = &mut block.v[range.clone()];
-        normalize_heads_in_place(v_row);
-        for head in 0..HEADS {
-            let scale = v_scale[index * HEADS + head];
-            for i in 0..HEAD_SIZE {
-                v_row[head * HEAD_SIZE + i] *= scale;
-            }
-        }
+        let scales = index * HEADS..(index + 1) * HEADS;
+        normalize_scale_heads_in_place(&mut block.k[range.clone()], &k_scale[scales.clone()]);
+        normalize_scale_heads_in_place(&mut block.v[range.clone()], &v_scale[scales]);
 
         block.k_deformed[range.clone()].copy_from_slice(&block.k[range.clone()]);
         for channel in range {
@@ -1772,6 +2085,35 @@ fn time_parts_block(
     }
 }
 
+/// Keep projection blocks full even when only a few outputs are needed.
+fn output_blocks(
+    out: &mut [f32],
+    mask: Option<&[bool]>,
+    project: impl Fn(usize, Option<&[usize]>, &mut [f32]) + Sync,
+) {
+    let block = LINEAR_BLOCK_ROWS * D_MODEL;
+    if let Some(mask) = mask {
+        let selected: Vec<_> = mask
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &keep)| keep.then_some(i))
+            .collect();
+        let mut compact = vec![0.0; selected.len() * D_MODEL];
+        compact
+            .par_chunks_mut(block)
+            .zip_eq(selected.par_chunks(LINEAR_BLOCK_ROWS))
+            .for_each(|(dest, rows)| project(0, Some(rows), dest));
+        for (src, dest) in compact.chunks_exact(D_MODEL).zip(selected) {
+            out[dest * D_MODEL..(dest + 1) * D_MODEL].copy_from_slice(src);
+        }
+    } else {
+        out.par_chunks_mut(block)
+            .enumerate()
+            .for_each(|(i, dest)| project(i * LINEAR_BLOCK_ROWS, None, dest));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn time_outputs(
     mixer: &TimeMixer,
     parts: &BulkTimeMixParts,
@@ -1780,49 +2122,46 @@ fn time_outputs(
     chunk_start: usize,
     chunk_rows: usize,
     approximate_projections: bool,
+    mask: Option<&[bool]>,
 ) -> Vec<f32> {
     let mut out = vec![0.0; chunk_rows * D_MODEL];
-    out.par_chunks_mut(LINEAR_BLOCK_ROWS * D_MODEL)
-        .enumerate()
-        .for_each(|(block_index, out_block)| {
-            let block_start = block_index * LINEAR_BLOCK_ROWS;
-            let rows = out_block.len() / D_MODEL;
-            let mut gated = [0.0f32; LINEAR_BLOCK_ROWS * D_MODEL];
-            let gated = &mut gated[..rows * D_MODEL];
-            for index in 0..rows {
-                let chunk_index = block_start + index;
-                let gated_row = &mut gated[index * D_MODEL..(index + 1) * D_MODEL];
-                mixer
-                    .out_group_norm
-                    .apply_into(row(recurrence, chunk_index), gated_row);
-
-                let r_row = row(&parts.r, chunk_index);
-                let k_row = row(&parts.k, chunk_index);
-                let v_row = row(&parts.v, chunk_index);
-                let g_row = row(&parts.g, chunk_index);
-                for head in 0..HEADS {
-                    let base = head * HEAD_SIZE;
-                    let mut bonus_scale = 0.0;
-                    for i in 0..HEAD_SIZE {
-                        bonus_scale += r_row[base + i] * mixer.bonus[base + i] * k_row[base + i];
-                    }
-                    for i in 0..HEAD_SIZE {
-                        let channel = base + i;
-                        gated_row[channel] =
-                            g_row[channel] * (gated_row[channel] + bonus_scale * v_row[channel]);
-                    }
-                }
+    output_blocks(&mut out, mask, |block_start, selected, out_block| {
+        let rows = out_block.len() / D_MODEL;
+        let mut gated = [0.0f32; LINEAR_BLOCK_ROWS * D_MODEL];
+        let gated = &mut gated[..rows * D_MODEL];
+        let src = if let Some(selected) = selected {
+            for (dest, &index) in out_block.chunks_exact_mut(D_MODEL).zip(selected) {
+                dest.copy_from_slice(row(recurrence, index));
             }
-            mixer
-                .w_o
-                .apply_block_approx_into(gated, out_block, rows, approximate_projections);
-            for index in 0..rows {
-                let input = row(trunk, chunk_start + block_start + index);
-                for channel in 0..D_MODEL {
-                    out_block[index * D_MODEL + channel] += input[channel];
-                }
+            &*out_block
+        } else {
+            &recurrence[block_start * D_MODEL..(block_start + rows) * D_MODEL]
+        };
+        mixer.out_group_norm.apply_batch_into(src, gated);
+        for index in 0..rows {
+            let chunk_index = selected.map_or(block_start + index, |ids| ids[index]);
+            bonus_gate_in_place(
+                &mut gated[index * D_MODEL..(index + 1) * D_MODEL],
+                row(&parts.r, chunk_index),
+                &mixer.bonus,
+                row(&parts.k, chunk_index),
+                row(&parts.v, chunk_index),
+                row(&parts.g, chunk_index),
+            );
+        }
+        mixer
+            .w_o
+            .apply_block_approx_into(gated, out_block, rows, approximate_projections);
+        for index in 0..rows {
+            let input = row(
+                trunk,
+                chunk_start + selected.map_or(block_start + index, |ids| ids[index]),
+            );
+            for channel in 0..D_MODEL {
+                out_block[index * D_MODEL + channel] += input[channel];
             }
-        });
+        }
+    });
     out
 }
 
@@ -1840,17 +2179,17 @@ fn channel_outputs(
     trunk: &mut [f32],
     approximate_projections: bool,
     query_after: bool,
+    mask: Option<&[bool]>,
 ) {
-    trunk[chunk_start * D_MODEL..(chunk_start + chunk_rows) * D_MODEL]
-        .par_chunks_mut(LINEAR_BLOCK_ROWS * D_MODEL)
-        .enumerate()
-        .for_each(|(block_index, trunk_block)| {
-            let block_start = block_index * LINEAR_BLOCK_ROWS;
+    output_blocks(
+        &mut trunk[chunk_start * D_MODEL..(chunk_start + chunk_rows) * D_MODEL],
+        mask,
+        |block_start, selected, trunk_block| {
             let rows = trunk_block.len() / D_MODEL;
             let mut mixed = [0.0f32; LINEAR_BLOCK_ROWS * D_MODEL];
             let mixed = &mut mixed[..rows * D_MODEL];
             for index in 0..rows {
-                let chunk_index = block_start + index;
+                let chunk_index = selected.map_or(block_start + index, |ids| ids[index]);
                 let own = row(cm_norm, chunk_index);
                 let mut rounded_shift = [0.0; D_MODEL];
                 let x_shift = if query_after {
@@ -1903,12 +2242,16 @@ fn channel_outputs(
             cm.w_v
                 .apply_block_approx_into(k, trunk_block, rows, approximate_projections);
             for index in 0..rows {
-                let input = row(time_out, block_start + index);
+                let input = row(
+                    time_out,
+                    selected.map_or(block_start + index, |ids| ids[index]),
+                );
                 for channel in 0..D_MODEL {
                     trunk_block[index * D_MODEL + channel] += input[channel];
                 }
             }
-        });
+        },
+    );
 }
 
 fn fill_time_mixed(
@@ -1929,10 +2272,72 @@ fn fill_time_mixed(
     }
 }
 
-#[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn bulk_state_only_head_sweeps_match_timesteps() {
+        let mut parts = BulkTimeMixParts::zeroed(9);
+        for (seed, values) in [
+            &mut parts.r,
+            &mut parts.k,
+            &mut parts.v,
+            &mut parts.w,
+            &mut parts.a,
+            &mut parts.k_deformed,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (i, value) in values.iter_mut().enumerate() {
+                *value = ((i * 13 + seed * 17) % 101) as f32 * 0.001;
+            }
+        }
+        // A nonzero chunk offset, interleaved streams, and both possible
+        // destinations of the final matrix after swapping scratch buffers.
+        let rows = [10, 12, 13, 16, 18];
+        let sparse = (0..9).map(|i| i % 3 != 0).collect::<Vec<_>>();
+        for (rows, mask) in [
+            (&rows[..4], None),
+            (&rows[..], None),
+            (&rows[..4], Some(sparse.clone())),
+            (&rows[..], Some(sparse)),
+        ] {
+            parts.readout = mask;
+            let mut matrix = vec![0.25; HEADS * HEAD_SIZE * HEAD_SIZE];
+            let mut expected = matrix.clone();
+            let mut scratch = vec![0.0; matrix.len()];
+            let mut out = vec![0.0; rows.len() * D_MODEL];
+            sweep_heads(&parts, rows, 10, &mut matrix, &mut scratch, &mut out);
+            for (position, &index) in rows.iter().enumerate() {
+                let mut actual = [0.0; D_MODEL];
+                gather_heads(&out, position, &mut actual);
+                let i = index as usize - 10;
+                let mut reference = [0.0; D_MODEL];
+                single_timestep_into::<true>(
+                    row(&parts.r, i),
+                    row(&parts.k, i),
+                    row(&parts.v, i),
+                    row(&parts.w, i),
+                    row(&parts.a, i),
+                    row(&parts.k_deformed, i),
+                    &expected,
+                    &mut reference,
+                    &mut scratch,
+                );
+                if parts.needs_readout(i) {
+                    assert_eq!(actual, reference);
+                } else {
+                    assert_eq!(actual, [0.0; D_MODEL]);
+                }
+                std::mem::swap(&mut expected, &mut scratch);
+            }
+            assert_eq!(matrix, expected);
+        }
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
     #[test]
     fn larger_chunks_are_limited_to_multicore_big_state_rebuilds() {
         for (threads, expected) in [

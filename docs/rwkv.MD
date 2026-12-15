@@ -80,85 +80,61 @@ descriptions stay in the source tree (the `exclude` list in
 Deck Options → RWKV → **Advanced** offers three model sizes for the entire
 local profile (since 2026-11-11, replacing the **Use Smaller Model** switch):
 
-What each size runs, by the schedulers the profile's presets use (the family wiring
-(SM114), [report](rwkv-sm114-2026-11-13.MD); the models of the 2026-11 release
-candidate, [report](rwkv-rc-2026-11.MD)). Each size runs exactly its own two models
-(a two-head model and an Instant-Only model) and never another size's model
-(`RWKV_SIZE_MODELS` in `qt/aqt/rwkv_model.py`; the native runtime also refuses a
-model key whose weights have other layer counts):
+The [session-input models](rwkv-next-family-2026-12-03.MD) are the defaults
+for all three sizes. They use the time each question was shown to track the
+review session. The former `ANKI_RWKV_NEXT_FAMILY` environment variable is no
+longer read. A profile keeps its saved size and one-model choice. The replay
+key includes the active model keys, so an upgrade from the November models
+rebuilds RWKV state once from retained reviews. The state format is unchanged.
 
-| Presets use | Big (`legacy`) | Small (`sm72e25`, default) | Tiny (`tiny`) |
+| Size | Profile value | Two-head model | Instant-Only model |
 | --- | --- | --- | --- |
-| RWKV-Instant and RWKV-Curve (default) | the show-time big model (SM91s2) for the curve, intervals and S90, beside the show-time instant-only big model (SM99) for RWKV-Instant | the show-time two-head cool-down for Small (SM118) beside the longer Small Instant-Only model (SM113) | the six-layer Tiny two-head model (SM130) beside the six-layer Tiny Instant-Only model (SM130) |
-| RWKV-Instant and RWKV-Curve, one-model opt-out on | the show-time big model (SM91s2) alone | the show-time two-head cool-down for Small (SM118) alone | the six-layer Tiny two-head model (SM130) alone |
-| RWKV-Instant without RWKV-Curve (opt-out ignored) | the show-time instant-only big model (SM99) alone | the longer Small Instant-Only model (SM113) alone | the six-layer Tiny Instant-Only model (SM130) alone |
-| RWKV-Curve only, or neither | the show-time big model (SM91s2) alone | the show-time two-head cool-down for Small (SM118) alone | the six-layer Tiny two-head model (SM130) alone |
+| Big | `legacy` | `sm187` | `sm188` |
+| Small (default) | `sm72e25` | `sm195th` | `sm205sio` |
+| Tiny | `tiny` | `sm217tth` | `sm217tio` |
 
-Model keys and folders: Big `legacy` (`RWKV_trained_on_5000_10000.bin`) and `sm99`;
-Small `sm118` and `sm113`; Tiny `sm130th` and `sm130io`. In every size the two-head
-model gives RWKV-Curve, the intervals, S90 and the Curve workload simulation.
-Big and Small use their Instant-Only model for RWKV-Instant recall and button
-probabilities. In Tiny's two-model mode, those predictions combine both instant
-heads by averaging their logits, with weights 0.69 for the Instant-Only model
-and 0.31 for the two-head model (SM170). Tiny's instant workload forecast and
-answer time still use the Instant-Only model alone.
+`runtime_models()` in `qt/aqt/rwkv_model.py` selects models from the same size
+according to the profile's presets. Using RWKV-Curve as Instant's due-date
+fallback counts as using Curve.
 
-The models these replace stay bundled, unused by any size: the show-time retrain (SM92,
-still a profile value of its own), the Tiny two-head model (SM106), the longer
-cool-down for Tiny (SM115), and the older Small Instant-Only model (SM98) and Tiny
-Instant-Only model (SM101).
+- With both schedulers, the two-head model supplies the curve, intervals,
+  S90 and Curve workload simulation. Big and Small use their Instant-Only
+  model for instant recall and button probabilities. Tiny combines the
+  logits from the Instant-Only model (0.68) and the two-head model (0.32).
+  Tiny's instant workload forecast uses the Instant-Only model alone.
+- With **Use one model for RWKV** enabled, both schedulers share the
+  two-head model. The switch has no effect with just one scheduler.
+- Instant alone uses the Instant-Only model and falls back to FSRS for due
+  dates and memory states. Curve alone, or neither scheduler, selects the
+  two-head model.
 
-**State format** (since 2026-11-23,
-[report](rwkv-lowrank-state-2026-11-23.MD)): every size stores each card and note
-head as a rank-2 product below 16 answers and a rank-4 product from the 16th answer,
-with int8 factor vectors and int8 shift vectors (`compact_lowrank_int8`, the
-default). Mean per card and per note over benchmark answer counts, one model: Big
-2,524 / 1,720 B, Small 839 / 470 B, Tiny 462 / 470 B. The release candidate's int8
-rows (`compact_cards_int8`, [report](rwkv-rc-state-format-2026-11-21.MD)) stored Big
-13,891 / 9,267 B, Small 2,545 / 1,315 B, Tiny 1,315 / 1,315 B (the six-layer Tiny
-keeps the Tiny card and note layers, so its state per card and note is the Tiny
-one; its cut deck, preset and user layers are per deck, preset and collection).
+**State format.** The default `compact_lowrank` format stores each card and
+note head at rank 1 after the first answer, rank 2 until the 16th answer and
+rank 4 from then on. It uses 6-bit factors for Big and Small, 8-bit factors
+for Tiny and 8-bit shift vectors for all sizes. Mean bytes per card and per
+note over benchmark answer counts for one model are 2,128 / 1,449 for Big,
+707 / 402 for Small and 462 / 470 for Tiny. See the [low-rank study](rwkv-lowrank-state-2026-11-23.MD)
+for the earlier 8-bit factors and the [November comparison](rwkv-rc-state-format-2026-11-21.MD)
+for the previous row format.
 
-**Answer time in every size** (since 2026-11-16, the time heads for the family
-(SM117); [report](rwkv-time-heads-2026-11-16.MD)). The answer time is the whole time
-on the card, front and back together: from the question shown to the grade press,
-capped at the preset's maximum answer seconds (the "Show answer" moment is not
-stored). Card Info's "recall within S s" means recalled (Hard, Good or Easy) and
-answered within S s, reading the back included. Every model a size runs has its
-own answer-time head: the show-time big model (SM91s2) and the show-time
-instant-only big model (SM99) (SM117), the show-time two-head cool-down for Small
-(SM118) and the longer Small Instant-Only model (SM113) (the time heads for the new
-candidates (SM119)), and the two six-layer Tiny models (SM130) (the answer-time
-heads for the six-layer Tiny (SM138)). The small engine's heads take 474 inputs
-(the residual after the input encoder and after each of the 4 layer rounds, the
-128-wide instant hidden layer, 26 history features); the six-layer Tiny has 2 layer
-rounds, so its heads take 346; a head of another width is refused beside a model.
-A head always runs on the model it was trained on: one model alone uses its own
-head, and a pair uses its Instant-Only model's head when it has one (its grade
-probabilities are the ones Card Info shows), else its two-head model's. So Big
-answers from the show-time instant-only big model (SM99) in the pair and alone,
-and from the show-time big model (SM91s2) with the opt-out; Small and Tiny answer
-from their Instant-Only model in the pair and alone, and from their two-head model
-with the opt-out. These heads also
-answer cards last reviewed today (format 2); only a card's first review has no
-estimate. The default small model (SM63, model key `sm72e25`) is no
-longer run by any size; it stays bundled, and a profile value `sm63` runs it alone
-for both schedulers until the next Deck Options save (like the older small models).
-Profiles holding the show-time retrain (SM92) or an older small model run that one
-model alone in every case. The big models (2,762,884 parameters each: the show-time big model (SM91s2)
-and the show-time instant-only big model (SM99), see below), the 331,511-parameter small models
-SM40, SM36 Muon, SM55, SM56, the small model, leak-free (SM72, cool-down from epoch
-15, from epoch 20 and from epoch 25), the show-time retrain of the release (SM92),
-the show-time two-head cool-down for Small (SM118),
-the instant-only small model (SM57), the Small Instant-Only model (SM98) and the longer Small Instant-Only model (SM113),
-the 311,786-parameter Tiny Instant-Only model (SM101), longer cool-down for Tiny
-(SM115) and Tiny two-head model (SM106), and the 185,057-parameter six-layer Tiny
-two-head and Instant-Only models (SM130) are bundled. Only the models the size and the presets'
-schedulers need, and their states, are loaded.
+**Answer time in every size.** Each model has its own answer-time head
+with 1,306 inputs for Big, 474 for Small and 346 for Tiny. A pair uses the
+Instant-Only model's head. A model running alone uses its own head. The
+estimate covers the time from showing the question to pressing a grade,
+including reading the back, capped at the preset's maximum answer seconds.
+Card Info's “recall within S s” means a Hard, Good or Easy grade within
+that time. Only the first review of a card lacks an estimate.
+
+Previous models remain bundled and loadable by key. In particular, the
+runtime key `legacy` identifies the November Big two-head model, whereas
+the *profile value* `legacy` selects the current Big size. The profile value
+`sm63` still loads the older `sm72e25` weights. Only the models required by
+the current choice and their states are loaded.
 
 Each size is a selectable card showing estimated model-state RAM and disk use,
 state per card and note, and separately labeled Curve and Instant Factory
-LogLoss relative to Big. Estimates use the profile's current card and note
+LogLoss relative to Big. The LogLoss and replay-time comparisons use the
+November 2026 models as a reference. The state estimates use the profile's current card and note
 counts, the saved state precision, and the schedulers used by its presets,
 including unsaved changes in Deck Options. They add the serialized card and
 note states separately; two-model layouts include both states and their pair
@@ -173,15 +149,12 @@ choice until it picks a size. The expandable explanation retains the upstream
 [Model Factory results](https://jschoreels.github.io/anki-rwkv/factory.html)
 and the matched five-model backup comparison in the SM56 report.
 
-At the default mixed precision, the cards also compare native model replay
-time against Big with the same scheduler layout. The reference is the median
-of three timed runs after one warm-up on 32,000 synthetic answers from 4,000
-cards and 2,000 notes with four Rayon threads; it excludes loading history and
-writing caches. On the development machine, Big / Small / Tiny replay took
-4,176 / 962 / 893 ms for paired models, 2,246 / 550 / 496 ms for one two-head
-model, and 2,305 / 543 / 486 ms for Instant-Only models. These are model replay
-comparisons, not total rebuild times or measured CPU utilization; actual gains
-depend on the computer and review history.
+The [November replay benchmark](rwkv-lowrank-state-2026-11-23.MD#speed)
+compares each layout with Big using four threads, 32,000 synthetic answers
+and the low-rank format with 8-bit factors. For pairs it measured 72% less
+replay time for Small and 84% less for Tiny. These measurements exclude
+history loading and cache writes. Actual times depend on the computer,
+review history, storage precision and model generation.
 
 The profile key is `rwkvModel`, with `legacy`, `sm40`, `sm36`, `sm55`, `sm56`, `sm72`, `sm72e20`, `sm63`, `sm72e25`, `sm92` and `tiny` as
 supported values (`RWKV_MODELS`; the three sizes are `RWKV_MODEL_SIZES`). Big and Small keep the values earlier
@@ -201,6 +174,17 @@ It updates the existing profile keys only after the configuration save succeeds.
 The counts are not sent on save or persisted. Failed saves and parameter-only
 optimization do not apply these choices.
 No collection configuration or synced state is added.
+
+**Build Cache**, **Prepare Calibration Data** and **Reschedule Cards with
+RWKV-Curve Intervals** each submit the edited deck settings and the requested
+action together. The desktop acknowledges submission with HTTP 202. It starts
+the action for the original collection only after the deck settings and profile
+choices have both been saved. A rejected or cancelled deck save leaves the draft
+and the one-time subdeck choice in the dialog. If only the profile write fails,
+Anki reports which settings were saved, reloads the committed deck settings
+and keeps the unsaved profile selections for another attempt. The action does
+not start in either case.
+
 Saving a model size or the one-model setting applies the choice in the open
 profile. If the effective runtime models change, Anki prompts to build state
 only or build state with calibration data. **Cancel** leaves RWKV state
@@ -209,7 +193,12 @@ does not require a profile reopen. If the effective models are unchanged, Anki k
 without prompting. Switching models reconstructs state from canonical retained
 review history and does not rewrite collection data or existing scheduling dates.
 
-Legacy (Big) weights are `qt/aqt/rwkv_inference/RWKV_trained_on_5000_10000.bin`. Since
+### Previous model generations
+
+The following sections document earlier releases. See the [current size
+mapping](#bundled-rwkv-models) for the active defaults.
+
+The original Legacy (Big) weights are `qt/aqt/rwkv_inference/RWKV_trained_on_5000_10000.bin`. Since
 2026-11-11 the file holds the show-time big model (SM91s2): the big model (1 leak-free
 epoch) trained one more epoch on show-time intervals (the time since the card's
 previous answer up to the moment the card is shown, the time RWKV-Instant gives the
@@ -222,7 +211,7 @@ leak-free epoch)'s show-time LogLoss, paired user bootstrap 95% CI) it scores Cu
 profile key stay; the hash changed, so Big profiles rebuild their state once. See
 the [Big on the show-time big model report](rwkv-sm107-2026-11-11.MD).
 
-Since 2026-11-12, Big runs the show-time instant-only big model (SM99) for
+From 2026-11-12 until the session-input switch, Big ran the show-time instant-only big model (SM99) for
 RWKV-Instant: alone when no preset uses RWKV-Curve, or beside SM91s2 when both
 schedulers are in use. With both, the one-model opt-out runs SM91s2 alone;
 RWKV-Curve alone also uses SM91s2. At the default state precision, one Big model
@@ -279,8 +268,8 @@ constant). `ModelKind` checks the card layers of the weights it loads (`sm101`: 
 every other small key: 2) and refuses a mismatch. `rwkv-sm40` selects the primary
 engine used by the offline benchmark API, and `--no-default-features` selects
 Legacy for those comparisons; all bundled models are available at runtime in
-either build. SM91s2 and SM99 share the big engine; the remaining bundled models
-use the small architecture's specialization. Only two engines are compiled. The standard format/check targets also cover the
+either build. SM91s2, SM99, SM187 and SM188 share the big engine. The remaining
+bundled models use the small architecture's specialization. Only two engines are compiled. The standard format/check targets also cover the
 included engine source.
 
 SM40, SM36, SM55, SM56, the three SM72 cool-downs, SM92, SM57 and SM98 have width 64, four 16-wide heads and card/deck/note/preset/user depths
@@ -338,11 +327,11 @@ Calculator** (both set `rwkv_review_enabled`):
 | RWKV-Curve only, or neither | ignored | (none) | the show-time retrain (SM92) (the small model (SM63) until SM114) | one |
 
 **RWKV-Instant without RWKV-Curve (the smart switch).** The size's Instant-Only
-model alone (the show-time instant-only big model (SM99) for Big, the longer Small
-Instant-Only model (SM113) for Small, the longer cool-down for Tiny (SM115) for Tiny) gives RWKV-Instant's recall and button probabilities
+model (`sm188` for Big, `sm205sio` for Small or `sm217tio` for Tiny) gives
+RWKV-Instant's recall and button probabilities
 (queue order, minimum daily reviews, repeat spacing, Card Info's RWKV recall and
-after-review rows, the stats and Browser RWKV recall), and the answer time when it
-has its own answer-time head (SM99 since 2026-11-16). It has no curve recall,
+after-review rows, the stats and Browser RWKV recall), and the answer time from
+its own head. It has no curve recall,
 intervals or S90: scheduling keeps the FSRS states, nothing writes an
 RWKV S90, Card Info shows FSRS stability and retrievability and omits the RWKV-Curve
 S90 rows (and the answer-time rows without a head), RWKV-Curve searches and columns stay empty, and
@@ -719,8 +708,13 @@ fields. The two spacing minimums appear in one row with units inside the fields.
 With Instant enabled, **Daily Limits** shows **Minimum reviews per day**,
 **New cards ignore minimum reviews** and **Also honor subdeck minimums** in both
 layouts: inline in the modern layout, and right after **Maximum reviews/day** in
-the classic layout. **New cards ignore minimum reviews** is greyed out while the
-minimum is 0; its saved value is kept. Their help entries appear in the Daily
+the classic layout. Under **Minimum reviews per day**, choose **This deck** to
+override the shared target or **Today only** to change it until the next Anki
+study day. **Today only** preserves the saved deck and preset values. Select
+**This deck** to end the temporary change early or **Preset** to clear both
+overrides. A value of 0 disables the minimum for the selected scope.
+**New cards ignore minimum reviews** is greyed out while the effective minimum
+is 0 and keeps its saved value. Their help entries appear in the Daily
 Limits help only while Instant is enabled. The RWKV card keeps repeat spacing,
 Curve intervals and maintenance actions visible. Its initially collapsed **Advanced** section contains
 the profile-wide model switch and **Compare RWKV with FSRS**. With Instant enabled,
@@ -857,6 +851,20 @@ individual prediction or undo frame, while checkpoint deltas are serialized
 directly from Rust into the local state store. State-only replay uses bounded
 16,384-review outer chunks so its feature and activation scratch space does not
 scale to the complete rebuild history.
+
+During a full state-only rebuild the runtime checks available memory between
+outer chunks. It estimates temporary memory from the active layers, matrix
+dimensions and activation buffers of every loaded model, assuming each row
+could introduce a new card and note. The estimate still budgets for dense
+matrices even when a worker can reuse a buffer for many low-rank states.
+It targets one eighth of available memory
+for this work, with batches between 128 and 16,384 reviews. The estimate uses
+free and inactive pages on macOS, available physical memory on Windows and
+`MemAvailable` on Linux, subject to the readable cgroup v2 limit. When no
+estimate is available the runtime uses a 256 MiB scratch budget. These are
+sizing estimates. The resident state, history, allocator and other parts of
+Anki also use memory.
+
 Cache size scales with the number of reviewed cards and notes that have RWKV
 state, so it can be much larger than the embedded model file on large
 collections.
@@ -940,7 +948,13 @@ ambiguous. Other collection mutations that can change replay inputs invalidate
 the resident state entirely. Each restore or rebuild is tied to the
 collection generation at which it started, so a result that finishes after a
 review, undo, redo, deck move, preset change, or similar mutation cannot be
-published as ready. Memorised history reuses the resident identity while it is
+published as ready. The desktop scheduler's `ResidentStateLifecycle` tracks
+these generations, warm-up claims, temporary holds and cached identities
+per backend and collection. Replacing the backend or closing the profile
+retires outstanding claims. A worker finishing late cannot release a newer
+claim or discard a newer revalidation candidate.
+
+Memorised history reuses the resident identity while it is
 known; otherwise it derives the identity once for the current mutation generation
 and reuses that canonical result. A failed disk-cache write therefore cannot make
 stale on-disk metadata authoritative for the in-memory runtime.
@@ -1178,12 +1192,15 @@ It falls back to full state invalidation when an affected historical card moves
 to a different preset or when the affected cards cannot be identified safely.
 At profile startup, Anki invalidates any previous resident state immediately,
 then waits for automatic startup sync to finish before attempting the
-operational cache restore. When the saved collection modification marker and
-replay semantics still match, Anki verifies the persisted cache files directly
-and skips rebuilding the complete canonical history in Python. A missing or
-changed marker first computes the canonical retained-history fingerprint inside
-the Rust collection backend and asks it to validate the expected manifest
-identity. If Rust returns a match and the replay semantics also match, Anki
+operational cache restore. On a cold start, Anki can verify the persisted
+cache files directly when the saved collection modification marker, latest
+revlog ID and replay semantics match. Undo can leave the modification marker
+unchanged, so Anki checks the latest ID through the revlog index. Even an
+extra non-answer row triggers fingerprint validation. After the resident state
+has been invalidated, a disk restore always validates history, including when
+a resident fingerprint check has already failed. Anki first asks the Rust
+collection backend to validate the expected manifest identity against the
+canonical retained-history fingerprint. If Rust returns a match and the replay semantics also match, Anki
 verifies and restores the cache without transferring or
 materializing the review history in Python. A fingerprint mismatch or an
 unavailable backend falls back to the full canonical Python validation, which
@@ -1311,8 +1328,11 @@ answered during the current scheduler day remains available after the maximum
 review limit is reached. It does not reserve review-limit capacity, and
 answering it again does not increment the deck's completed-review counter.
 
-`rwkv_review_minimum_reviews_per_day` sets the selected deck's floor for a
-scheduler day. Normally eligible review and interday learning cards, plus
+Each deck uses its **Today only** minimum for the matching study day, then
+falls back to **This deck** if set, or the preset's
+`rwkv_review_minimum_reviews_per_day`. The last temporary value is available
+when selecting **Today only** again.
+Normally eligible review and interday learning cards, plus
 reviews already completed today in the selected deck and its subdecks, count
 toward it. If more reviews are needed, RWKV pulls forward scored review cards
 from the selected subtree in ascending retrievability, independently of the
@@ -1349,8 +1369,8 @@ The deck-specific **Also honor subdeck minimums** option is off by default.
 When enabled, the selected deck also enforces the minimum of each direct
 subdeck. Each of those subdecks independently decides whether to enforce its own
 direct children's minimums, allowing some branches to remain pooled while
-others are subdivided. The minimum amounts come from each deck's preset; the
-option itself belongs to the deck. **Apply this setting to all subdecks on
+others are subdivided. Each subdeck uses its own override or preset minimum.
+**Apply this setting to all subdecks on
 save** copies only the option to every descendant without changing their
 presets or their other settings. More specific minimums are satisfied first,
 so those reviews also count toward their ancestors' minimums before the
@@ -1362,10 +1382,12 @@ ancestor minimums do not apply while studying a subdeck. Deck browser counts
 and Instant forecasts use the same selected-deck and recursive minimum rules.
 Cards currently in a filtered deck's review or interday-learning queue count
 toward their original deck's applicable minimums. This accounting is transient
-and does not mark those cards as reviewed today. The deck-specific option is
-stored in the deck's `other` metadata under
-`jschoreels.rwkv.respect_subdeck_minimums`, which preserves it through legacy
-deck serialization without changing shared presets.
+and does not mark those cards as reviewed today. The deck's `other` metadata
+stores the optional minimum under `jschoreels.rwkv.minimum_reviews_per_day`,
+the temporary minimum and study day as `{limit, today}` under
+`jschoreels.rwkv.minimum_reviews_today`, and the subdeck option under
+`jschoreels.rwkv.respect_subdeck_minimums`. These settings survive legacy deck
+serialization without changing shared presets.
 
 Instant admits reviews once it has their RWKV scores. When the new-card gather order is `Ascending
 retrievability (RWKV)` or `Descending retrievability (RWKV)`, queue scoring also
@@ -1407,6 +1429,9 @@ rejected when it tries to install.
 If a new presentation of a card cannot obtain an RWKV prediction, it does not
 attach metadata from an earlier presentation. A redraw of the same answer can
 retain metadata matching the scheduling states already shown.
+RWKV-Curve rebuilds only the four answer choices. Add-ons receive the current
+state captured when Anki fetched the card, including its custom data and the
+original elapsed time for a relearning step.
 
 RWKV always uses the time since a new card was created only when predicting
 retrievability before its first Learning review. The corresponding answer is
@@ -1452,6 +1477,11 @@ This accelerates frequent review-time refreshes while preserving the full
 installed score map for cards outside the refreshed window. Those cards keep their
 scores until they are answered or rescored by a later queue update. If the scoring
 backend is busy, a synchronous refresh preserves the installed scores and targets.
+Background reviewer updates share up to 250 ms of waiting for the model across
+preparation, scoring and installation. This lets a short Card Info calculation
+finish. If time runs out, the reviewer keeps the installed scores. A timed-out
+candidate refresh also skips the full-deck fallback. Refreshes required before
+showing the next card still wait for the model and check for stale results.
 
 Deck tree review counts use the same eligibility rules when a current-day RWKV
 queue score map is installed. Scored normal-deck review cards above target
@@ -1494,6 +1524,14 @@ preparation and later UI updates, and preparing a reviewer queue clears the
 count-only cache. This keeps startup responsive while allowing every displayed
 RWKV scope to converge to its RWKV eligibility counts before the reviewer is
 opened.
+
+For deck list summaries, the GUI hook
+`deck_browser_did_update_counts(deck_browser, new_count, learn_count, review_count)`
+publishes root totals on the main thread after the initial render and when the
+background count refresh finishes for that page. Add-ons can use these values
+directly. On the overview, `OverviewContent.deck_id` identifies the displayed
+deck. Run any additional collection reads in a `QueryOp` and discard the result
+if the user has left the page.
 
 RWKV-Instant review counts also show how many reviews the daily limit still
 allows today, for example `50 (≤100)`. The grey `(≤N)` label appears beside the
@@ -1595,7 +1633,7 @@ RWKV-Instant per card:
 - `is:rwkv:due` matches review cards whose source deck has
   `rwkv_review_instant_order_enabled` and whose fresh RWKV-Instant score passes
   the same target-retention, same-day, and repeat-spacing eligibility rules as
-  the review queue. The deck-wide `rwkv_review_minimum_reviews_per_day` floor is
+  the review queue. The deck's daily review minimum is
   not applied because it is not an intrinsic per-card due property. Once
   matching cards are moved into a filtered deck, however, their outstanding
   filtered reviews count toward the source deck's floor as described above.
@@ -2486,6 +2524,52 @@ recovery checkpoints, persistence and the following queue-count refresh still ad
 work beyond a standalone native state-reconstruction benchmark.
 Replay logs report the active model and storage precision.
 
+The **RWKV** button next to **Sync** opens the dashboard for the current profile.
+Like **Statistics**, it opens in a separate window that you can keep open while
+reviewing. Clicking **RWKV** again brings the same window forward. Use the
+standard window controls or press **Esc** to close it. Anki remembers its size
+and position. In the diagnostic report, **Back to dashboard** returns to the
+previous tab.
+The indicator is green when the context is resident and the required state files
+are present, yellow while state is being prepared, red when attention is needed,
+and grey when no preset uses RWKV. **State files** lists sizes and modification
+times. In the red state, **Rebuild state** runs the same state-only build as Deck
+Options. **Export diagnostics** previews a report you can copy to the clipboard.
+It omits paths, review IDs and card content.
+
+The toolbar and dashboard share one status monitor. Scheduler transitions,
+build progress, successful preparation, preset edits and sync all feed the same
+evaluation. The monitor combines queued requests for the active collection
+and ignores pending work from a closed profile. While RWKV is enabled, it
+checks again one second after each evaluation to catch external file changes.
+This check reads runtime flags and file metadata without replaying reviews or
+querying the collection.
+
+The desktop GUI hook `rwkv_state_did_change(mw, state, message)` publishes the
+initial status and subsequent changes on the main thread. The state is
+`disabled`, `loading`, `ready` or `error`. A change to the localized message
+also triggers the hook, even when the color stays the same. Add-ons that need
+to know when preparation succeeds can continue using `rwkv_state_did_prepare`.
+Rebuilding the toolbar restores the current indicator without publishing another
+change or reloading the dashboard graphs.
+
+The graphs use the same local prediction tables as Search Stats Extended and
+work without the add-on. Opening the dashboard does not trigger a replay.
+**Daily recall** plots the last 30 study days, using the collection's day boundary.
+Each observation covers either that day's graded answers or the last N graded
+answers through the end of that day, including earlier days when needed.
+Actual recall includes same-day and filtered reviews. The estimate averages
+available RWKV predictions in that window. The displayed counts show coverage.
+The gap is actual minus predicted recall in percentage points and stays blank
+when no estimate is available.
+
+**Calibration** and **UM+** compare the same eligible reviews with predictions
+from both models. Calibration groups predictions separately for each model and
+plots observed recall against mean predicted recall. UM+ groups reviews by
+RWKV minus FSRS prediction in five-point steps and shows each model's mean
+prediction minus actual recall. The two UM+ scores include every group, even
+when the default display filter hides groups with fewer than 200 reviews.
+
 **Prepare Calibration Data** is the separate manual refresh for historical graph
 data. It clears both derived prediction tables, rebuilds FSRS predictions and
 validation folds for every deck preset using its current parameters, history
@@ -2722,36 +2806,69 @@ UI-time prediction hooks only use that warmed state after it is ready.
 Full collection history preparation shares the Rust fingerprint traversal:
 history filtering, elapsed times, preset routing, per-card replay metadata,
 history hashing, and the recovery checkpoint are computed together in Rust.
-The desktop converts the returned review rows to its existing replay inputs.
+For a full state-only build, the desktop passes the original history response
+to the embedded runtime. Rust reads the review rows directly, including the
+show times used by models with session inputs. Python still reads the review
+IDs and checkpoint metadata. It releases the decoded rows and keeps the
+encoded response for replay. Rust scans it once to select curve rows and
+decodes the model inputs one outer chunk at a time.
 Explicit first-review elapsed overrides, ignored review ids, and preserved
 learning-start cutoffs retain the same semantics. Deck-scoped and incremental
-replay continue to use the desktop builder and its caller-supplied prefix maps.
-If the native preparation call fails, a warning records the error and the desktop
-builder retries the full history. An interrupted call is re-raised, not retried;
-progress callbacks, which can cancel preparation, run before and after it.
+replay request chronological rows from the same Rust selector. It filters by
+card, home deck and review ID and applies Forget markers and history resets.
+The desktop builder applies the caller's prefix maps, ignored review IDs and
+learning-start cutoffs. Older backends without the row query use the desktop
+SQL selector.
+If full native preparation fails, Anki logs a warning and retries with the
+desktop builder. Interruptions propagate immediately. Progress callbacks can
+cancel preparation before or after a query.
 This changes neither the persisted cache format nor the model's replay math.
 
-Historical replay in the embedded Rust runtime uses a bulk sequence-mode path.
-Pointwise work (norms, lerp mixes, projections, loras, heads) runs in parallel
-across reviews, while recurrent-state updates stay sequential within each card,
-note, deck, preset, and global stream. State-only replay additionally schedules
-review chunks and scope modules as a dependency-safe wavefront: while the
-global module processes one chunk, preset, note, deck, and card can process
-newer chunks concurrently. Answer projection stages run through a blocked
-`Linear` kernel that preserves the per-review accumulation order, so persisted
-states and recall curves remain bit-identical. Optional pre-answer query
-predictions use the original module-at-a-time path and run as a second read-only
-lane over the same pre-review states; on macOS, large query-only projections use
-Accelerate/BLAS and may differ by tiny floating-point rounding amounts without
-affecting persisted state. On 2026-07-02, a full state-cache
+Historical replay in the embedded Rust runtime batches feature encoding,
+normalization and projections across reviews. Each card, note, deck, preset
+and global stream still advances in review order. Small and Tiny interleave
+layers across scopes in model order. Big can overlap work on successive chunks
+across scopes during state-only replay. Long uncompressed streams can advance
+their four independent heads in parallel. Each head keeps the original review
+order. The blocked kernels preserve the per-review accumulation order for
+answers, so persisted states and recall curves remain bit-identical.
+
+A full rebuild computes a card's recall curve only on its last review before
+each checkpoint, including the end of the history. Every review advances the
+recurrent matrix. The final layer skips the receptance and gate projections,
+output dot products and output projections for rows that need no readout.
+When the layer has a channel mixer, each selected row also needs the preceding
+time-mixer output in its stream. The last row of each stream supplies the
+channel shift for the next chunk.
+Compatible model pairs share the feature inputs and stream indices. Each
+model applies its own weights and advances its own recurrent state. Only
+checkpoint boundaries have complete curves and feature state for both models.
+Progress and cancellation still run between batches, and interrupted builds
+are discarded.
+
+Replay checks stored states before advancing any stream. It validates packed
+low-rank factors once and leaves the matrices packed until a worker starts
+that stream's layer. The worker reuses dense buffers across groups of streams
+within the layer. Consecutive writes keep the rounded left factors and answer
+count in memory. Each write uses exactly the stored precision. The final
+write of a sweep packs the factors and releases the dense buffer after any
+post-answer query. A later chunk restores the matrix from those factors when
+needed. Packing a stream for the resident cache reserves space for the shifts
+and packed matrices together. The checkpoint format is unchanged.
+
+Optional pre-answer queries run as a second read-only lane over the same
+pre-review states. On macOS, large query-only projections use Accelerate/BLAS
+and may differ by tiny floating-point rounding amounts without affecting
+persisted state. On 2026-07-02, a full state-cache
 build over a 207,805-review desktop collection measured about 5x faster than
 per-review replay: 153.7s to 30.5s with calibration recording, and 80.3s to
 14.9s without.
 
-The desktop bridge sends warm-up reviews to the embedded runtime as a packed
-binary payload (`warm_up_reviews_packed`, magic `ARWKVWU1`, same row layout as
-the packed prediction-request format) instead of per-review Python tuples,
-falling back to tuple rows when the packed binding is unavailable. The pyo3
+For partial histories, prediction recording and runtimes without the full
+rebuild binding, the desktop bridge sends a packed binary payload
+(`warm_up_reviews_packed`, magic `ARWKVWU1`, same row layout as the packed
+prediction-request format). It falls back to tuple rows when the packed
+binding is unavailable. The pyo3
 bindings release the GIL for the duration of each warm-up chunk and while
 serializing the warm-up snapshot, so Python-side work such as UI progress
 updates no longer stalls behind multi-second replay calls.

@@ -401,11 +401,11 @@ deck-config-rwkv-model-baseline = Baseline
 deck-config-rwkv-model-not-used = Not used
 deck-config-rwkv-model-rebuild-baseline = Model replay time: baseline
 deck-config-rwkv-model-rebuild-saving = About { $percent }% less model replay time
-deck-config-rwkv-model-loss-legend = LogLoss is relative to Big with the same scheduler settings; lower is better.
+deck-config-rwkv-model-loss-legend = LogLoss and replay times are based on the November 2026 models. LogLoss is relative to Big with the same scheduler settings. Lower is better.
 deck-config-rwkv-model-estimates-help = About these estimates
 deck-config-rwkv-model-estimates-explanation = State estimates use this profile's card and note counts and the selected storage precision. They include model state only, not model weights, shared state, cache overhead, or other Anki memory and disk use. Actual usage can be lower when some cards have no state.
 deck-config-rwkv-model-estimates-loss = Factory LogLoss comes from 722 held-out users; the figures can vary across collections.
-deck-config-rwkv-model-estimates-rebuild = Replay-time comparisons use a synthetic benchmark at the default state precision. They exclude history loading and cache writes; your results depend on your computer and review history.
+deck-config-rwkv-model-estimates-rebuild = Replay-time comparisons use a synthetic benchmark with 8-bit low-rank factors. They exclude history loading and cache writes. Your results depend on your computer and review history.
 deck-config-rwkv-model-sm92-description = Kept from an earlier version: one model for both schedulers. Pick a size above to switch.
 deck-config-rwkv-single-model = Use one model for RWKV
 deck-config-rwkv-single-model-explanation = When your presets use both RWKV-Instant and RWKV-Curve (including as Instant's fallback), each normally uses its own model of the chosen size. Turn this on to use the size's Curve model for both: it uses less memory, but Instant predictions are slightly less accurate.
@@ -462,6 +462,10 @@ deck-config-rwkv-review-minimum-reviews-per-day-tooltip =
     lowest-retrievability review cards from this deck and its subdecks until the
     target is met. Reviews already completed today count toward the target. The
     normal maximum review limits and same-day repeat safeguards still apply.
+
+    Choose `This deck` to set a separate minimum or `Preset` to use the shared
+    minimum. Choose `Today only` to change this deck's minimum until the next
+    study day. Set it to 0 to disable the minimum.
 deck-config-rwkv-review-new-cards-ignore-minimum-reviews = New cards ignore minimum reviews
 deck-config-rwkv-review-new-cards-ignore-minimum-reviews-tooltip =
     Only applies with RWKV-Instant. When the only reviews left are ones pulled
@@ -1068,6 +1072,7 @@ deck-config-study-new-limit = New cards per day
 deck-config-study-minimum = Review minimum
 deck-config-study-maximum = Review maximum
 deck-config-study-new-scope = New-card limit scope
+deck-config-study-minimum-scope = Review minimum scope
 deck-config-study-review-scope = Review limit scope
 deck-config-study-retention-scope = Desired retention scope
 deck-config-study-pool = Cards to select

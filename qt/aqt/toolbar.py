@@ -304,6 +304,8 @@ class Toolbar:
             js=["js/vendor/jquery.min.js", "js/toolbar.js"],
             context=web_context,
         )
+        # Add-ons can replace the toolbar page without changing RWKV state.
+        self.mw.rwkv_dashboard.update_toolbar()
         self.web.adjustHeightToFit()
 
     def redraw(self) -> None:
@@ -383,6 +385,9 @@ class Toolbar:
         ]
 
         links.append(self._create_sync_link())
+        links.append(
+            self.create_link("rwkv", "RWKV", self.mw.rwkv_dashboard.open, id="rwkv")
+        )
 
         gui_hooks.top_toolbar_did_init_links(links, self)
 

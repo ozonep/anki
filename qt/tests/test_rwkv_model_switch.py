@@ -14,6 +14,7 @@ import aqt
 from anki.deck_config_pb2 import UpdateDeckConfigsRequest
 from aqt import mediasrv, rwkv_scheduler
 from aqt.qt import QApplication, QEventLoop, QMessageBox, Qt, QTimer, QWidget
+from aqt.rwkv import runtime_state, state_cache
 from aqt.rwkv_model import RwkvRuntimeModels
 from aqt.rwkv_srs_benchmark import EmbeddedRwkvReviewerBackend
 
@@ -77,7 +78,9 @@ def test_saved_model_change_prompts_and_builds_without_reopening(
     owner._rwkv_state_cache_loading = previous_operation  # type: ignore[attr-defined]
     owner.show()
     monkeypatch.setattr(aqt, "mw", owner)
-    monkeypatch.setattr(rwkv_scheduler, "_reviewer_backend", _backend("sm118", "sm113"))
+    monkeypatch.setattr(
+        runtime_state, "_reviewer_backend", _backend("sm195th", "sm205sio")
+    )
     builds: list[tuple[RwkvRuntimeModels, bool, bool]] = []
 
     def build(_owner: object, **kwargs: object) -> None:
@@ -89,7 +92,7 @@ def test_saved_model_change_prompts_and_builds_without_reopening(
             )
         )
 
-    monkeypatch.setattr(rwkv_scheduler, "build_rwkv_state_cache_with_progress", build)
+    monkeypatch.setattr(state_cache, "build_rwkv_state_cache_with_progress", build)
     loop = QEventLoop()
     timer = QTimer()
     timer.setInterval(10)
@@ -124,7 +127,9 @@ def test_saved_model_change_prompts_and_builds_without_reopening(
             rwkv_scheduler._finish_rwkv_state_cache_operation(
                 owner, ready=False, prewarm_reason="previous operation"
             )
-        assert builds == [(RwkvRuntimeModels("sm130th", "sm130io"), True, calibration)]
+        assert builds == [
+            (RwkvRuntimeModels("sm217tth", "sm217tio"), True, calibration)
+        ]
     finally:
         timer.stop()
         timeout.stop()
@@ -136,8 +141,8 @@ def test_saved_model_change_prompts_and_builds_without_reopening(
 @pytest.mark.parametrize(
     "curve,instant,models",
     [
-        (False, True, ("sm113", None)),
-        (True, False, ("sm118", None)),
+        (False, True, ("sm205sio", None)),
+        (True, False, ("sm195th", None)),
     ],
 )
 def test_one_model_setting_keeps_the_same_state_with_one_scheduler(
@@ -150,9 +155,9 @@ def test_one_model_setting_keeps_the_same_state_with_one_scheduler(
     owner = _owner(app, curve=curve, instant=instant)
     monkeypatch.setattr(aqt, "mw", owner)
     backend = _backend(*models)
-    monkeypatch.setattr(rwkv_scheduler, "_reviewer_backend", backend)
+    monkeypatch.setattr(runtime_state, "_reviewer_backend", backend)
     build = MagicMock()
-    monkeypatch.setattr(rwkv_scheduler, "build_rwkv_state_cache_with_progress", build)
+    monkeypatch.setattr(state_cache, "build_rwkv_state_cache_with_progress", build)
     try:
         request = UpdateDeckConfigsRequest()
         request.rwkv_profile_settings.model = "sm72e25"
@@ -176,8 +181,8 @@ def test_one_model_setting_keeps_the_same_state_with_one_scheduler(
 @pytest.mark.parametrize(
     "curve,instant,old_models,new_models",
     [
-        (False, True, ("sm113", None), RwkvRuntimeModels("sm130io")),
-        (True, False, ("sm118", None), RwkvRuntimeModels("sm130th")),
+        (False, True, ("sm205sio", None), RwkvRuntimeModels("sm217tio")),
+        (True, False, ("sm195th", None), RwkvRuntimeModels("sm217tth")),
     ],
 )
 def test_saved_size_change_prompts_with_one_scheduler(
@@ -190,11 +195,11 @@ def test_saved_size_change_prompts_with_one_scheduler(
 ) -> None:
     owner = _owner(app, curve=curve, instant=instant)
     monkeypatch.setattr(aqt, "mw", owner)
-    monkeypatch.setattr(rwkv_scheduler, "_reviewer_backend", _backend(*old_models))
+    monkeypatch.setattr(runtime_state, "_reviewer_backend", _backend(*old_models))
     prompt = MagicMock()
     build = MagicMock()
     monkeypatch.setattr("aqt.utils.ask_user_dialog", prompt)
-    monkeypatch.setattr(rwkv_scheduler, "build_rwkv_state_cache_with_progress", build)
+    monkeypatch.setattr(state_cache, "build_rwkv_state_cache_with_progress", build)
     try:
         _save_tiny()
         app.processEvents()
@@ -211,11 +216,13 @@ def test_postponed_model_rebuild_does_not_start_automatic_recovery(
 ) -> None:
     owner = _owner(app, curve=True, instant=True)
     monkeypatch.setattr(aqt, "mw", owner)
-    monkeypatch.setattr(rwkv_scheduler, "_reviewer_backend", _backend("sm118", "sm113"))
+    monkeypatch.setattr(
+        runtime_state, "_reviewer_backend", _backend("sm195th", "sm205sio")
+    )
     prompt = MagicMock()
     build = MagicMock()
     monkeypatch.setattr("aqt.utils.ask_user_dialog", prompt)
-    monkeypatch.setattr(rwkv_scheduler, "build_rwkv_state_cache_with_progress", build)
+    monkeypatch.setattr(state_cache, "build_rwkv_state_cache_with_progress", build)
     try:
         _save_tiny()
         assert rwkv_scheduler.rwkv_state_cache_loading(owner)
@@ -241,9 +248,11 @@ def test_escape_postpones_the_model_rebuild(
     owner = _owner(app, curve=True, instant=True)
     owner.show()
     monkeypatch.setattr(aqt, "mw", owner)
-    monkeypatch.setattr(rwkv_scheduler, "_reviewer_backend", _backend("sm118", "sm113"))
+    monkeypatch.setattr(
+        runtime_state, "_reviewer_backend", _backend("sm195th", "sm205sio")
+    )
     build = MagicMock()
-    monkeypatch.setattr(rwkv_scheduler, "build_rwkv_state_cache_with_progress", build)
+    monkeypatch.setattr(state_cache, "build_rwkv_state_cache_with_progress", build)
     loop = QEventLoop()
     timer = QTimer()
     timer.setInterval(10)
@@ -290,12 +299,14 @@ def test_scheduled_recovery_waits_for_model_rebuild_choice(
         single_shot=lambda _delay, callback: scheduled.append(callback)
     )
     monkeypatch.setattr(aqt, "mw", owner)
-    monkeypatch.setattr(rwkv_scheduler, "_reviewer_backend", _backend("sm118", "sm113"))
-    monkeypatch.setattr(rwkv_scheduler, "_rwkv_resident_state_ready", lambda _mw: False)
+    monkeypatch.setattr(
+        runtime_state, "_reviewer_backend", _backend("sm195th", "sm205sio")
+    )
+    monkeypatch.setattr(state_cache, "_rwkv_resident_state_ready", lambda _mw: False)
     prompt = MagicMock()
     build = MagicMock()
     monkeypatch.setattr("aqt.utils.ask_user_dialog", prompt)
-    monkeypatch.setattr(rwkv_scheduler, "build_rwkv_state_cache_with_progress", build)
+    monkeypatch.setattr(state_cache, "build_rwkv_state_cache_with_progress", build)
     try:
         assert rwkv_scheduler.request_rwkv_state_cache_recovery(owner, reason="test")
         assert len(scheduled) == 1
@@ -316,11 +327,13 @@ def test_model_rebuild_waits_for_an_existing_cache_operation(
     owner = _owner(app, curve=True, instant=True)
     owner._rwkv_state_cache_loading = True  # type: ignore[attr-defined]
     monkeypatch.setattr(aqt, "mw", owner)
-    monkeypatch.setattr(rwkv_scheduler, "_reviewer_backend", _backend("sm118", "sm113"))
+    monkeypatch.setattr(
+        runtime_state, "_reviewer_backend", _backend("sm195th", "sm205sio")
+    )
     prompt = MagicMock()
     build = MagicMock()
     monkeypatch.setattr("aqt.utils.ask_user_dialog", prompt)
-    monkeypatch.setattr(rwkv_scheduler, "build_rwkv_state_cache_with_progress", build)
+    monkeypatch.setattr(state_cache, "build_rwkv_state_cache_with_progress", build)
     try:
         _save_tiny()
         app.processEvents()
@@ -341,7 +354,9 @@ def test_postponing_model_rebuild_keeps_existing_operation_loading(
     owner = _owner(app, curve=True, instant=True)
     owner._rwkv_state_cache_loading = True  # type: ignore[attr-defined]
     monkeypatch.setattr(aqt, "mw", owner)
-    monkeypatch.setattr(rwkv_scheduler, "_reviewer_backend", _backend("sm118", "sm113"))
+    monkeypatch.setattr(
+        runtime_state, "_reviewer_backend", _backend("sm195th", "sm205sio")
+    )
     prompt = MagicMock()
     monkeypatch.setattr("aqt.utils.ask_user_dialog", prompt)
     try:
@@ -366,7 +381,7 @@ def test_model_change_discards_backend_started_before_save(
 
     owner = _owner(app, curve=True, instant=True)
     monkeypatch.setattr(aqt, "mw", owner)
-    monkeypatch.setattr(rwkv_scheduler, "_reviewer_backend", None)
+    monkeypatch.setattr(runtime_state, "_reviewer_backend", None)
     monkeypatch.delenv("ANKI_RWKV_MODEL_PATH", raising=False)
     monkeypatch.delenv("ANKI_RWKV_BENCHMARK_PATH", raising=False)
     started = threading.Event()
@@ -382,7 +397,7 @@ def test_model_change_discards_backend_started_before_save(
     prompt = MagicMock()
     monkeypatch.setattr("aqt.utils.ask_user_dialog", prompt)
     monkeypatch.setattr(
-        rwkv_scheduler, "build_rwkv_state_cache_with_progress", MagicMock()
+        state_cache, "build_rwkv_state_cache_with_progress", MagicMock()
     )
     worker = threading.Thread(
         target=lambda: result.append(
@@ -414,11 +429,13 @@ def test_one_model_setting_prompts_when_it_changes_the_active_models(
 ) -> None:
     owner = _owner(app, curve=True, instant=True)
     monkeypatch.setattr(aqt, "mw", owner)
-    monkeypatch.setattr(rwkv_scheduler, "_reviewer_backend", _backend("sm118", "sm113"))
+    monkeypatch.setattr(
+        runtime_state, "_reviewer_backend", _backend("sm195th", "sm205sio")
+    )
     prompt = MagicMock()
     build = MagicMock()
     monkeypatch.setattr("aqt.utils.ask_user_dialog", prompt)
-    monkeypatch.setattr(rwkv_scheduler, "build_rwkv_state_cache_with_progress", build)
+    monkeypatch.setattr(state_cache, "build_rwkv_state_cache_with_progress", build)
     request = UpdateDeckConfigsRequest()
     request.rwkv_profile_settings.model = "sm72e25"
     request.rwkv_profile_settings.state_precision = "int8"
@@ -429,7 +446,7 @@ def test_one_model_setting_prompts_when_it_changes_the_active_models(
         prompt.call_args.kwargs["callback"](0)
         assert rwkv_scheduler._rwkv_runtime_models_for_profile(
             owner
-        ) == RwkvRuntimeModels("sm118")
+        ) == RwkvRuntimeModels("sm195th")
         build.assert_called_once()
     finally:
         owner.close()

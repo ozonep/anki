@@ -5,8 +5,6 @@ from __future__ import annotations
 
 import importlib.util
 import logging
-import math
-import struct
 import sys
 import threading
 import time
@@ -17,13 +15,49 @@ from pathlib import Path
 from typing import Any, cast
 
 from anki import scheduler_pb2
+from aqt.rwkv import scheduling_states
+from aqt.rwkv.reviewer_backend import RwkvStatefulReviewerBackend
+from aqt.rwkv.scheduling_states import rwkv_review_identity, rwkv_review_input  # noqa: F401
 from aqt.rwkv_answer_time import (
     ANSWER_TIME_THRESHOLDS_SECONDS,
     RwkvAnswerTimePrediction,
     answer_time_prediction_from_native,
 )
-from aqt.rwkv_history import NativeReviewInputs
-from aqt.rwkv_scheduler import (
+from aqt.rwkv_backend import _predict_review_request
+from aqt.rwkv_history_rows import NativeReviewInputs
+
+# Keep the native row and packing helpers available to benchmark scripts.
+from aqt.rwkv_native_codec import (  # noqa: F401
+    _PACKED_PREDICTION_REQUEST_HEADER,
+    _PACKED_PREDICTION_REQUEST_MAGIC,
+    _PACKED_PREDICTION_REQUEST_ROW,
+    _PACKED_SHOW_MILLIS_PRESENT,
+    _PACKED_WARM_UP_REVIEW_MAGIC,
+    _button_probabilities_from_tuple,
+    _optional_interval,
+    _optional_unrounded_interval,
+    _packed_memorised_query_inputs,
+    _packed_prediction_requests,
+    _packed_review_input_row,
+    _packed_warm_up_reviews,
+    _prediction_request_row,
+    _review_input_row,
+    _rust_prediction_row,
+    _selected_state_items,
+    _state_bytes,
+    _unrounded_interval_override_from_tuple,
+    _whole_interval,
+    _workload_bucket_probabilities,
+    _workload_input_row,
+    _workload_snapshot,
+    _workload_snapshot_for_review_inputs,
+)
+from aqt.rwkv_recall import (
+    interval_from_recall_curve,
+    unrounded_interval_from_recall_curve,
+)
+from aqt.rwkv_simulation import _RwkvWorkloadScheduling
+from aqt.rwkv_types import (  # noqa: F401
     RwkvBackendCacheSnapshot,
     RwkvButtonProbabilities,
     RwkvForecastCardInput,
@@ -38,26 +72,13 @@ from aqt.rwkv_scheduler import (
     RwkvReviewPredictionRequest,
     RwkvReviewTransition,
     RwkvStateCacheSnapshotCallback,
-    RwkvStatefulReviewerBackend,
     RwkvWarmUpProgress,
     RwkvWarmUpProgressCallback,
     _rwkv_state_update_input,
-    _RwkvWorkloadScheduling,
-    interval_from_recall_curve,
-    rwkv_review_identity,
-    rwkv_review_input,
-    unrounded_interval_from_recall_curve,
 )
 
 logger = logging.getLogger(__name__)
 
-# Version 3 rows end with the show time (presence bit 13) for models with
-# session inputs (SM179); the native runtime still reads version 2.
-_PACKED_PREDICTION_REQUEST_MAGIC = b"ARWKVPR3"
-_PACKED_WARM_UP_REVIEW_MAGIC = b"ARWKVWU3"
-_PACKED_PREDICTION_REQUEST_HEADER = struct.Struct("<8sI")
-_PACKED_PREDICTION_REQUEST_ROW = struct.Struct("<IqqqqBBqqqqqffffBq")
-_PACKED_SHOW_MILLIS_PRESENT = 1 << 13
 _RUST_WARMUP_CHUNK_SIZE = 16_384
 _RUST_STATE_ONLY_WARMUP_CHUNK_SIZE = 16_384
 
@@ -134,11 +155,7 @@ class SrsBenchmarkRwkvReviewerBackend(RwkvReviewerBackend):
                     )
                     prediction_recorder(review_id, _probability_as_float(probability))
 
-            curve = self._process.process_row(
-                self._row_builder.row_for(_rwkv_state_update_input(review_input))
-            )
-            if curve is not None:
-                self._curves[review_input.identity.card_id] = curve
+            self._process_answer(review_input)
 
             if processed == total or processed % report_every == 0:
                 _report_warmup_progress(progress, processed=processed, total=total)
@@ -149,17 +166,15 @@ class SrsBenchmarkRwkvReviewerBackend(RwkvReviewerBackend):
         reviewer: object,
         card: object,
     ) -> RwkvReviewPrediction | None:
-        identity = rwkv_review_identity(reviewer, card)
-        if identity is None:
+        review_input = scheduling_states._review_input_for_card(reviewer, card)
+        if review_input is None:
             return None
-
-        review_input = rwkv_review_input(
-            reviewer=reviewer,
-            card=card,
-            identity=identity,
-            ease=None,
-        )
         probability = self._process.imm_predict(self._row_builder.row_for(review_input))
+        return self._prediction_from_probability(review_input, probability)
+
+    def _prediction_from_probability(
+        self, review_input: RwkvReviewInput, probability: object
+    ) -> RwkvReviewPrediction:
         intervals = self._interval_overrides(review_input)
         s90s = self._s90_overrides(review_input)
         return RwkvReviewPrediction(
@@ -177,16 +192,9 @@ class SrsBenchmarkRwkvReviewerBackend(RwkvReviewerBackend):
         reviewer: object,
         card: object,
     ) -> RwkvReviewPrediction | None:
-        identity = rwkv_review_identity(reviewer, card)
-        if identity is None:
+        review_input = scheduling_states._review_input_for_card(reviewer, card)
+        if review_input is None:
             return None
-
-        review_input = rwkv_review_input(
-            reviewer=reviewer,
-            card=card,
-            identity=identity,
-            ease=None,
-        )
         probability = self._process.imm_predict(self._row_builder.row_for(review_input))
         return RwkvReviewPrediction(retrievability=_probability_as_float(probability))
 
@@ -199,16 +207,11 @@ class SrsBenchmarkRwkvReviewerBackend(RwkvReviewerBackend):
         predictions: list[RwkvReviewPrediction | None] = [None] * len(candidates)
 
         for index, candidate in enumerate(candidates):
-            identity = rwkv_review_identity(candidate.reviewer, candidate.card)
-            if identity is None:
-                continue
-
-            review_input = rwkv_review_input(
-                reviewer=candidate.reviewer,
-                card=candidate.card,
-                identity=identity,
-                ease=None,
+            review_input = scheduling_states._review_input_for_card(
+                candidate.reviewer, candidate.card
             )
+            if review_input is None:
+                continue
             inputs_by_index.append((index, review_input))
             rows.append(self._row_builder.row_for(review_input))
 
@@ -225,15 +228,8 @@ class SrsBenchmarkRwkvReviewerBackend(RwkvReviewerBackend):
         for (index, review_input), probability in zip(
             inputs_by_index, probabilities, strict=True
         ):
-            intervals = self._interval_overrides(review_input)
-            s90s = self._s90_overrides(review_input)
-            predictions[index] = RwkvReviewPrediction(
-                retrievability=_probability_as_float(probability),
-                curve_retrievability=self._curve_retrievability(review_input),
-                current_interval=_whole_interval(intervals.good),
-                current_s90=s90s.good,
-                interval_overrides=intervals,
-                s90_overrides=s90s,
+            predictions[index] = self._prediction_from_probability(
+                review_input, probability
             )
 
         return predictions
@@ -245,21 +241,16 @@ class SrsBenchmarkRwkvReviewerBackend(RwkvReviewerBackend):
         card: object,
         ease: int,
     ) -> None:
-        identity = rwkv_review_identity(reviewer, card)
-        if identity is None:
-            return
+        review_input = scheduling_states._rwkv_answer_input(reviewer, card, ease)
+        if review_input is not None:
+            self._process_answer(review_input)
 
-        review_input = rwkv_review_input(
-            reviewer=reviewer,
-            card=card,
-            identity=identity,
-            ease=ease,
-        )
+    def _process_answer(self, review_input: RwkvReviewInput) -> None:
         curve = self._process.process_row(
             self._row_builder.row_for(_rwkv_state_update_input(review_input))
         )
         if curve is not None:
-            self._curves[identity.card_id] = curve
+            self._curves[review_input.identity.card_id] = curve
 
     def _interval_overrides(
         self, review_input: RwkvReviewInput
@@ -385,6 +376,29 @@ class EmbeddedRwkvReviewerBackend(RwkvStatefulReviewerBackend):
         )
 
 
+def _native_review_prediction(row: Sequence[Any]) -> RwkvReviewPrediction:
+    (
+        retrievability,
+        curve_retrievability,
+        current_interval,
+        current_s90,
+        intervals,
+        s90s,
+        button_probabilities,
+    ) = row
+    return RwkvReviewPrediction(
+        retrievability=float(retrievability),
+        curve_retrievability=(
+            float(curve_retrievability) if curve_retrievability is not None else None
+        ),
+        current_interval=_optional_interval(current_interval),
+        current_s90=_optional_unrounded_interval(current_s90),
+        interval_overrides=_unrounded_interval_override_from_tuple(intervals),
+        s90_overrides=_unrounded_interval_override_from_tuple(s90s),
+        button_probabilities=_button_probabilities_from_tuple(button_probabilities),
+    )
+
+
 class _RustRwkvRuntime:
     resident_warm_up_state = True
 
@@ -444,13 +458,7 @@ class _RustRwkvRuntime:
         identity = review_input.identity
         with self._locked_process():
             (
-                retrievability,
-                curve_retrievability,
-                current_interval,
-                current_s90,
-                intervals,
-                s90s,
-                button_probabilities,
+                *prediction_row,
                 next_card_state,
                 next_note_state,
                 next_deck_state,
@@ -478,21 +486,7 @@ class _RustRwkvRuntime:
             )
 
         return RwkvReviewTransition(
-            prediction=RwkvReviewPrediction(
-                retrievability=float(retrievability),
-                curve_retrievability=(
-                    float(curve_retrievability)
-                    if curve_retrievability is not None
-                    else None
-                ),
-                current_interval=_optional_interval(current_interval),
-                current_s90=_optional_unrounded_interval(current_s90),
-                interval_overrides=_unrounded_interval_override_from_tuple(intervals),
-                s90_overrides=_unrounded_interval_override_from_tuple(s90s),
-                button_probabilities=_button_probabilities_from_tuple(
-                    button_probabilities
-                ),
-            ),
+            prediction=_native_review_prediction(prediction_row),
             card_state=next_card_state,
             note_state=next_note_state,
             deck_state=next_deck_state,
@@ -526,19 +520,33 @@ class _RustRwkvRuntime:
         warm_up_packed = getattr(self._process, "warm_up_reviews_packed", None)
 
         with self._locked_process():
+            prepare = getattr(self._process, "prepare_state_build", None)
+            build = (
+                prepare(reviews.encoded, snapshot_endpoints)
+                if not record_predictions
+                and isinstance(reviews, NativeReviewInputs)
+                and reviews.encoded is not None
+                and callable(prepare)
+                else None
+            )
             while processed < total:
                 chunk_end = min(processed + backend_chunk_size, total)
                 if endpoint_index < len(snapshot_endpoints):
                     chunk_end = min(chunk_end, snapshot_endpoints[endpoint_index])
-                chunk = reviews[processed:chunk_end]
-                if callable(warm_up_packed):
+                if build is not None:
+                    build.advance(self._process, chunk_end)
+                    predictions: Sequence[tuple[int, float]] = ()
+                elif callable(warm_up_packed):
                     predictions = warm_up_packed(
-                        _packed_warm_up_reviews(chunk),
+                        _packed_warm_up_reviews(reviews[processed:chunk_end]),
                         record_predictions,
                     )
                 else:
                     predictions = self._process.warm_up_reviews(
-                        [_review_input_row(review_input) for review_input in chunk],
+                        [
+                            _review_input_row(review_input)
+                            for review_input in reviews[processed:chunk_end]
+                        ],
                         record_predictions,
                     )
                 if (
@@ -553,7 +561,7 @@ class _RustRwkvRuntime:
                         predictions,
                     )
 
-                processed += len(chunk)
+                processed = chunk_end
                 if (
                     endpoint_index < len(snapshot_endpoints)
                     and processed == snapshot_endpoints[endpoint_index]
@@ -736,17 +744,7 @@ class _RustRwkvRuntime:
     ) -> Sequence[RwkvReviewPrediction | None]:
         predict_many = getattr(self._process, "predict_many", None)
         if not callable(predict_many):
-            return [
-                self.review(
-                    review_input=request.review_input,
-                    card_state=request.card_state,
-                    note_state=request.note_state,
-                    deck_state=request.deck_state,
-                    preset_state=request.preset_state,
-                    global_state=request.global_state,
-                ).prediction
-                for request in requests
-            ]
+            return [_predict_review_request(self, request) for request in requests]
 
         build_start = time.monotonic()
         rows = [_rust_prediction_row(request) for request in requests]
@@ -772,32 +770,7 @@ class _RustRwkvRuntime:
             build_elapsed_ms + predict_elapsed_ms,
         )
 
-        return [
-            RwkvReviewPrediction(
-                retrievability=float(retrievability),
-                curve_retrievability=(
-                    float(curve_retrievability)
-                    if curve_retrievability is not None
-                    else None
-                ),
-                current_interval=_optional_interval(current_interval),
-                current_s90=_optional_unrounded_interval(current_s90),
-                interval_overrides=_unrounded_interval_override_from_tuple(intervals),
-                s90_overrides=_unrounded_interval_override_from_tuple(s90s),
-                button_probabilities=_button_probabilities_from_tuple(
-                    button_probabilities
-                ),
-            )
-            for (
-                retrievability,
-                curve_retrievability,
-                current_interval,
-                current_s90,
-                intervals,
-                s90s,
-                button_probabilities,
-            ) in outputs
-        ]
+        return [_native_review_prediction(row) for row in outputs]
 
     def has_answer_time_head(self) -> bool:
         has_head = getattr(self._process, "has_answer_time_head", None)
@@ -1024,52 +997,7 @@ class _RustRwkvRuntime:
         query_inputs: Sequence[RwkvReviewInput],
         snapshot: RwkvBackendCacheSnapshot,
     ) -> Sequence[Sequence[float]]:
-        predict_many = getattr(
-            self._process,
-            "predict_retrievability_many_after_reviews",
-            None,
-        )
-        if not callable(predict_many):
-            raise ValueError("RWKV future retrievability prediction is unavailable")
-
-        build_start = time.monotonic()
-        answer_rows = [_review_input_row(answer) for answer in answers]
-        query_rows = [_review_input_row(review_input) for review_input in query_inputs]
-        snapshot_row = _workload_snapshot_for_review_inputs(
-            snapshot,
-            (*answers, *query_inputs),
-        )
-        build_elapsed_ms = (time.monotonic() - build_start) * 1000
-        predict_start = time.monotonic()
-        logger.debug(
-            "RWKV embedded Rust future retrievability multi-answer batch bridge "
-            "started: answers=%s requests=%s build_elapsed_ms=%.1f",
-            len(answer_rows),
-            len(query_rows),
-            build_elapsed_ms,
-        )
-        with self._locked_process():
-            outputs = predict_many(answer_rows, query_rows, snapshot_row)
-        predict_elapsed_ms = (time.monotonic() - predict_start) * 1000
-        if len(outputs) != len(answers):
-            raise ValueError("RWKV future retrievability answer count mismatch")
-        if any(len(answer_outputs) != len(query_inputs) for answer_outputs in outputs):
-            raise ValueError("RWKV future retrievability prediction count mismatch")
-
-        logger.debug(
-            "RWKV embedded Rust future retrievability multi-answer batch predicted: "
-            "answers=%s requests=%s build_elapsed_ms=%.1f bridge_elapsed_ms=%.1f "
-            "elapsed_ms=%.1f",
-            len(answer_rows),
-            len(query_rows),
-            build_elapsed_ms,
-            predict_elapsed_ms,
-            build_elapsed_ms + predict_elapsed_ms,
-        )
-        return [
-            [float(retrievability) for retrievability in answer_outputs]
-            for answer_outputs in outputs
-        ]
+        return self._predict_after_reviews(answers, query_inputs, snapshot)
 
     def predict_retrievability_many_after_reviews_from_warm_up(
         self,
@@ -1077,50 +1005,78 @@ class _RustRwkvRuntime:
         answers: Sequence[RwkvReviewInput],
         query_inputs: Sequence[RwkvReviewInput],
     ) -> Sequence[Sequence[float]]:
-        predict_many = getattr(
-            self._process,
-            "predict_retrievability_many_after_reviews_from_warm_up",
-            None,
-        )
+        return self._predict_after_reviews(answers, query_inputs, None)
+
+    def _predict_after_reviews(
+        self,
+        answers: Sequence[RwkvReviewInput],
+        query_inputs: Sequence[RwkvReviewInput],
+        snapshot: RwkvBackendCacheSnapshot | None,
+    ) -> Sequence[Sequence[float]]:
+        if snapshot is None:
+            predict_many = getattr(
+                self._process,
+                "predict_retrievability_many_after_reviews_from_warm_up",
+                None,
+            )
+            label = "resident future retrievability multi-answer batch"
+            error = "RWKV resident future prediction"
+        else:
+            predict_many = getattr(
+                self._process, "predict_retrievability_many_after_reviews", None
+            )
+            label = "future retrievability multi-answer batch"
+            error = "RWKV future retrievability"
         if not callable(predict_many):
+            resident = "resident " if snapshot is None else ""
             raise ValueError(
-                "RWKV resident future retrievability prediction is unavailable"
+                f"RWKV {resident}future retrievability prediction is unavailable"
             )
 
         build_start = time.monotonic()
         answer_rows = [_review_input_row(answer) for answer in answers]
         query_rows = [_review_input_row(review_input) for review_input in query_inputs]
+        snapshot_row = (
+            _workload_snapshot_for_review_inputs(snapshot, (*answers, *query_inputs))
+            if snapshot is not None
+            else None
+        )
         build_elapsed_ms = (time.monotonic() - build_start) * 1000
         predict_start = time.monotonic()
         logger.debug(
-            "RWKV embedded Rust resident future retrievability multi-answer batch "
-            "started: answers=%s requests=%s build_elapsed_ms=%.1f",
+            "RWKV embedded Rust %s%s started: answers=%s requests=%s build_elapsed_ms=%.1f",
+            label,
+            " bridge" if snapshot is not None else "",
             len(answer_rows),
             len(query_rows),
             build_elapsed_ms,
         )
         with self._locked_process():
-            outputs = predict_many(answer_rows, query_rows)
+            outputs = (
+                predict_many(answer_rows, query_rows)
+                if snapshot_row is None
+                else predict_many(answer_rows, query_rows, snapshot_row)
+            )
         predict_elapsed_ms = (time.monotonic() - predict_start) * 1000
         if len(outputs) != len(answers):
-            raise ValueError("RWKV resident future prediction answer count mismatch")
-        if any(len(answer_outputs) != len(query_inputs) for answer_outputs in outputs):
-            raise ValueError("RWKV resident future prediction count mismatch")
-
+            raise ValueError(f"{error} answer count mismatch")
+        if any(len(batch) != len(query_inputs) for batch in outputs):
+            raise ValueError(
+                "RWKV resident future prediction count mismatch"
+                if snapshot is None
+                else "RWKV future retrievability prediction count mismatch"
+            )
         logger.debug(
-            "RWKV embedded Rust resident future retrievability multi-answer batch "
-            "predicted: answers=%s requests=%s build_elapsed_ms=%.1f "
+            "RWKV embedded Rust %s predicted: answers=%s requests=%s build_elapsed_ms=%.1f "
             "bridge_elapsed_ms=%.1f elapsed_ms=%.1f",
+            label,
             len(answer_rows),
             len(query_rows),
             build_elapsed_ms,
             predict_elapsed_ms,
             build_elapsed_ms + predict_elapsed_ms,
         )
-        return [
-            [float(retrievability) for retrievability in answer_outputs]
-            for answer_outputs in outputs
-        ]
+        return [[float(value) for value in batch] for batch in outputs]
 
     def supports_resident_workload_simulation(self) -> bool:
         return callable(getattr(self._process, "simulate_workload_from_warm_up", None))
@@ -1520,155 +1476,6 @@ class _RustRwkvRuntime:
             )
 
 
-def _review_input_row(
-    review_input: RwkvReviewInput,
-) -> tuple[
-    int,
-    int | None,
-    int | None,
-    int | None,
-    bool,
-    int | None,
-    int | None,
-    int | None,
-    int | None,
-    int | None,
-    int | None,
-    float | None,
-    float | None,
-    float | None,
-    float | None,
-    bool,
-]:
-    identity = review_input.identity
-    return (
-        identity.card_id,
-        identity.note_id,
-        identity.deck_id,
-        identity.preset_id,
-        review_input.is_query,
-        review_input.ease,
-        review_input.duration_millis,
-        review_input.card_type,
-        review_input.day_offset,
-        review_input.current_elapsed_days,
-        review_input.current_elapsed_seconds,
-        *review_input.target_retentions,
-        review_input.enforce_grade_order,
-    )
-
-
-def _workload_input_row(
-    review_input: RwkvReviewInput,
-) -> tuple[
-    int,
-    int | None,
-    int | None,
-    int | None,
-    bool,
-    int | None,
-    int | None,
-    int | None,
-    int | None,
-    int | None,
-    int | None,
-    float | None,
-    float | None,
-    float | None,
-    float | None,
-    bool,
-    int | None,
-    int | None,
-    int | None,
-    int | None,
-]:
-    return (
-        *_review_input_row(review_input),
-        review_input.interval_days,
-        review_input.ease_factor,
-        review_input.reps,
-        review_input.lapses,
-    )
-
-
-def _workload_snapshot(
-    snapshot: RwkvBackendCacheSnapshot,
-) -> tuple[
-    list[tuple[int, bytes]],
-    list[tuple[int, bytes]],
-    list[tuple[int, bytes]],
-    list[tuple[int, bytes]],
-    bytes | None,
-    bytes | None,
-]:
-    return (
-        sorted(snapshot.card_states.items()),
-        sorted(snapshot.note_states.items()),
-        sorted(snapshot.deck_states.items()),
-        sorted(snapshot.preset_states.items()),
-        snapshot.global_state,
-        snapshot.runtime_state,
-    )
-
-
-def _workload_snapshot_for_review_inputs(
-    snapshot: RwkvBackendCacheSnapshot,
-    review_inputs: Sequence[RwkvReviewInput],
-) -> tuple[
-    list[tuple[int, bytes]],
-    list[tuple[int, bytes]],
-    list[tuple[int, bytes]],
-    list[tuple[int, bytes]],
-    bytes | None,
-    bytes | None,
-]:
-    card_ids = {review_input.identity.card_id for review_input in review_inputs}
-    note_ids = {
-        note_id
-        for review_input in review_inputs
-        if (note_id := review_input.identity.note_id) is not None
-    }
-    deck_ids = {
-        deck_id
-        for review_input in review_inputs
-        if (deck_id := review_input.identity.deck_id) is not None
-    }
-    preset_ids = {
-        preset_id
-        for review_input in review_inputs
-        if (preset_id := review_input.identity.preset_id) is not None
-    }
-    return (
-        _selected_state_items(snapshot.card_states, card_ids),
-        _selected_state_items(snapshot.note_states, note_ids),
-        _selected_state_items(snapshot.deck_states, deck_ids),
-        _selected_state_items(snapshot.preset_states, preset_ids),
-        snapshot.global_state,
-        snapshot.runtime_state,
-    )
-
-
-def _selected_state_items(
-    states: dict[int, bytes],
-    selected_ids: set[int],
-) -> list[tuple[int, bytes]]:
-    return [
-        (state_id, states[state_id])
-        for state_id in sorted(selected_ids)
-        if state_id in states
-    ]
-
-
-def _workload_bucket_probabilities(
-    review_model: object,
-) -> list[tuple[int, float, float, float, float]]:
-    probabilities = getattr(review_model, "bucket_probabilities")
-    return [
-        (int(bucket), float(again), float(hard), float(good), float(easy))
-        for bucket, (again, hard, good, easy) in sorted(probabilities.items())
-    ]
-
-
 def _record_warm_up_predictions(
     prediction_recorder: Callable[[int, float], None],
     review_ids: Sequence[int],
@@ -1689,218 +1496,6 @@ def _record_warm_up_predictions(
     else:
         for review_id, retrievability in rows:
             prediction_recorder(review_id, retrievability)
-
-
-def _prediction_request_row(
-    request: RwkvReviewPredictionRequest,
-) -> tuple[
-    int,
-    int | None,
-    int | None,
-    int | None,
-    bool,
-    int | None,
-    int | None,
-    int | None,
-    int | None,
-    int | None,
-    int | None,
-    float | None,
-    float | None,
-    float | None,
-    float | None,
-    bool,
-    bytes | None,
-    bytes | None,
-    bytes | None,
-    bytes | None,
-    bytes | None,
-]:
-    return (
-        *_review_input_row(request.review_input),
-        _state_bytes(request.card_state),
-        _state_bytes(request.note_state),
-        _state_bytes(request.deck_state),
-        _state_bytes(request.preset_state),
-        _state_bytes(request.global_state),
-    )
-
-
-def _packed_prediction_requests(
-    requests: Sequence[RwkvReviewPredictionRequest],
-) -> tuple[
-    bytes,
-    tuple[
-        list[bytes | None],
-        list[bytes | None],
-        list[bytes | None],
-        list[bytes | None],
-        list[bytes | None],
-    ],
-]:
-    payload = bytearray(
-        _PACKED_PREDICTION_REQUEST_HEADER.pack(
-            _PACKED_PREDICTION_REQUEST_MAGIC,
-            len(requests),
-        )
-    )
-    card_states: list[bytes | None] = []
-    note_states: list[bytes | None] = []
-    deck_states: list[bytes | None] = []
-    preset_states: list[bytes | None] = []
-    global_states: list[bytes | None] = []
-
-    for request in requests:
-        payload.extend(_packed_review_input_row(request.review_input))
-
-        card_states.append(_state_bytes(request.card_state))
-        note_states.append(_state_bytes(request.note_state))
-        deck_states.append(_state_bytes(request.deck_state))
-        preset_states.append(_state_bytes(request.preset_state))
-        global_states.append(_state_bytes(request.global_state))
-
-    return (
-        bytes(payload),
-        (card_states, note_states, deck_states, preset_states, global_states),
-    )
-
-
-def _packed_review_input_row(
-    review_input: RwkvReviewInput,
-    *,
-    query_day: int | None = None,
-) -> bytes:
-    identity = review_input.identity
-    presence = 0
-
-    def optional_i64(value: int | None, bit: int) -> int:
-        nonlocal presence
-        if value is None:
-            return 0
-        presence |= 1 << bit
-        return int(value)
-
-    def optional_f32(value: float | None, bit: int) -> float:
-        nonlocal presence
-        if value is None:
-            return 0.0
-        presence |= 1 << bit
-        return float(value)
-
-    note_id = optional_i64(identity.note_id, 0)
-    deck_id = optional_i64(identity.deck_id, 1)
-    preset_id = optional_i64(identity.preset_id, 2)
-    if query_day is None:
-        is_query = review_input.is_query
-        ease_value = review_input.ease
-        duration_millis_value = review_input.duration_millis
-        day_offset_value = review_input.day_offset
-        current_elapsed_days_value = review_input.current_elapsed_days
-        current_elapsed_seconds_value = review_input.current_elapsed_seconds
-        show_millis_value = review_input.show_millis
-    else:
-        if review_input.day_offset is None:
-            raise ValueError("RWKV Memorised query input has no review day")
-        elapsed_days = max(0, query_day - review_input.day_offset)
-        is_query = True
-        ease_value = None
-        duration_millis_value = None
-        day_offset_value = query_day
-        current_elapsed_days_value = elapsed_days
-        current_elapsed_seconds_value = elapsed_days * 86_400
-        # A hypothetical query on a scheduler day has no show time of its own.
-        show_millis_value = None
-
-    ease = optional_i64(ease_value, 3)
-    duration_millis = optional_i64(duration_millis_value, 4)
-    card_type = optional_i64(review_input.card_type, 5)
-    day_offset = optional_i64(day_offset_value, 6)
-    current_elapsed_days = optional_i64(current_elapsed_days_value, 7)
-    current_elapsed_seconds = optional_i64(current_elapsed_seconds_value, 8)
-    target_retention_again = optional_f32(review_input.target_retentions[0], 9)
-    target_retention_hard = optional_f32(review_input.target_retentions[1], 10)
-    target_retention_good = optional_f32(review_input.target_retentions[2], 11)
-    target_retention_easy = optional_f32(review_input.target_retentions[3], 12)
-    show_millis = optional_i64(show_millis_value, 13)
-
-    return _PACKED_PREDICTION_REQUEST_ROW.pack(
-        presence,
-        identity.card_id,
-        note_id,
-        deck_id,
-        preset_id,
-        1 if is_query else 0,
-        ease,
-        duration_millis,
-        card_type,
-        day_offset,
-        current_elapsed_days,
-        current_elapsed_seconds,
-        target_retention_again,
-        target_retention_hard,
-        target_retention_good,
-        target_retention_easy,
-        1 if review_input.enforce_grade_order else 0,
-        show_millis,
-    )
-
-
-def _packed_warm_up_reviews(reviews: Sequence[RwkvReviewInput]) -> bytes:
-    payload = bytearray(
-        _PACKED_PREDICTION_REQUEST_HEADER.pack(
-            _PACKED_WARM_UP_REVIEW_MAGIC,
-            len(reviews),
-        )
-    )
-    if isinstance(reviews, NativeReviewInputs):
-        # Canonical answers carry every optional integer (bits 0–8), including
-        # the -1 elapsed sentinel for a first review, no retention targets,
-        # and the show time Rust computed from the revlog (bit 13).
-        pack = _PACKED_PREDICTION_REQUEST_ROW.pack
-        presence = 0x1FF | _PACKED_SHOW_MILLIS_PRESENT
-        for row in reviews.rows:
-            payload.extend(
-                pack(
-                    presence,
-                    row.card_id,
-                    row.note_id,
-                    row.deck_id,
-                    row.preset_id,
-                    False,
-                    row.ease,
-                    row.duration_millis,
-                    row.card_type,
-                    row.day_offset,
-                    row.elapsed_days,
-                    row.elapsed_seconds,
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                    True,
-                    row.show_millis,
-                )
-            )
-    else:
-        for review_input in reviews:
-            payload.extend(_packed_review_input_row(review_input))
-    return bytes(payload)
-
-
-def _packed_memorised_query_inputs(
-    review_inputs: Sequence[RwkvReviewInput],
-    *,
-    day: int,
-) -> bytes:
-    payload = bytearray(
-        _PACKED_PREDICTION_REQUEST_HEADER.pack(
-            _PACKED_WARM_UP_REVIEW_MAGIC,
-            len(review_inputs),
-        )
-    )
-    for review_input in review_inputs:
-        payload.extend(_packed_review_input_row(review_input, query_day=day))
-    return bytes(payload)
 
 
 def _warmup_progress_interval(total: int) -> int:
@@ -1927,79 +1522,6 @@ def _report_warmup_progress(
 ) -> None:
     if progress is not None:
         progress(RwkvWarmUpProgress(processed_reviews=processed, total_reviews=total))
-
-
-def _rust_prediction_row(request: RwkvReviewPredictionRequest) -> tuple:
-    review_input = request.review_input
-    return (
-        review_input.identity.card_id,
-        review_input.identity.note_id,
-        review_input.identity.deck_id,
-        review_input.identity.preset_id,
-        review_input.is_query,
-        review_input.ease,
-        review_input.duration_millis,
-        review_input.card_type,
-        review_input.day_offset,
-        review_input.current_elapsed_days,
-        review_input.current_elapsed_seconds,
-        *review_input.target_retentions,
-        review_input.enforce_grade_order,
-        _state_bytes(request.card_state),
-        _state_bytes(request.note_state),
-        _state_bytes(request.deck_state),
-        _state_bytes(request.preset_state),
-        _state_bytes(request.global_state),
-    )
-
-
-def _state_bytes(state: object | None) -> bytes | None:
-    if state is None:
-        return None
-    if isinstance(state, bytes):
-        return state
-    raise TypeError("RWKV Rust state must be bytes")
-
-
-def _whole_interval(value: float | None) -> int | None:
-    return None if value is None else max(1, math.ceil(value))
-
-
-def _unrounded_interval_override_from_tuple(values: object) -> RwkvIntervalOverride:
-    if not isinstance(values, tuple) or len(values) != 4:
-        return RwkvIntervalOverride()
-
-    return RwkvIntervalOverride(
-        again=_optional_unrounded_interval(values[0]),
-        hard=_optional_unrounded_interval(values[1]),
-        good=_optional_unrounded_interval(values[2]),
-        easy=_optional_unrounded_interval(values[3]),
-    )
-
-
-def _optional_unrounded_interval(value: object) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    return float(value) if math.isfinite(value) and value > 0 else None
-
-
-def _button_probabilities_from_tuple(
-    values: object,
-) -> RwkvButtonProbabilities | None:
-    if not isinstance(values, tuple) or len(values) != 4:
-        return None
-
-    probabilities = []
-    for value in values:
-        if not isinstance(value, int | float) or isinstance(value, bool):
-            return None
-        probabilities.append(float(value))
-
-    return cast(RwkvButtonProbabilities, tuple(probabilities))
-
-
-def _optional_interval(value: object) -> int | None:
-    return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
 class SrsBenchmarkReviewRowBuilder:

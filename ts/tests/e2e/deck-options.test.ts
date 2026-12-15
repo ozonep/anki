@@ -98,6 +98,85 @@ test("Daily Limits holds the RWKV-Instant minimum and saves new cards ignoring i
     expect(saved?.rwkvReviewMinimumReviewsPerDay).toBe(30);
 });
 
+test("Daily Limits restores the deck and preset minimums after a today-only change", async ({ page }) => {
+    let saved: UpdateDeckConfigsRequest | undefined;
+    await page.route("**/_anki/getDeckConfigsForUpdate", async (route) => {
+        const response = await route.fetch();
+        const data = DeckConfigsForUpdate.fromBinary(await response.body());
+        const config = data.allConfig.find((entry) => entry.config!.id === data.currentDeck!.configId)!.config!.config!;
+        config.rwkvReviewInstantOrderEnabled = true;
+        config.rwkvReviewMinimumReviewsPerDay = 40;
+        data.allConfig.push(
+            new DeckConfigsForUpdate_ConfigWithExtra({
+                config: { id: 2n, name: "Other", config: { ...config, rwkvReviewMinimumReviewsPerDay: 12 } },
+            }),
+        );
+        if (saved) {
+            data.currentDeck!.limits = saved.limits;
+            data.currentDeck!.configId = saved.configs.at(-1)!.id;
+        }
+        await route.fulfill({ response, body: Buffer.from(data.toBinary()) });
+    });
+    await page.route("**/_anki/updateDeckConfigsAndClose", async (route) => {
+        saved = decodeRequestBody(route.request(), UpdateDeckConfigsRequest);
+        await route.fulfill({ body: Buffer.from(new OpChanges().toBinary()) });
+    });
+    await page.goto("/deck-options/1");
+    const limits = page.getByRole("heading", { name: "Daily Limits", exact: true }).locator("../..");
+    const row = limits.locator(".row").filter({ hasText: /^Minimum reviews per day/ });
+    const minimum = row.getByRole("spinbutton");
+    const deck = row.getByRole("button", { name: "This deck", exact: true });
+    const today = row.getByRole("button", { name: "Today only", exact: true });
+    const preset = row.getByRole("button", { name: "Preset", exact: true });
+    const ignore = limits.getByRole("checkbox", { name: "New cards ignore minimum reviews", exact: true });
+    const save = page.getByRole("button", { name: "Save", exact: true });
+    await expect(preset).toHaveAttribute("aria-pressed", "true");
+    await deck.click();
+    await expect(minimum).toHaveValue("40");
+    await minimum.fill("0");
+    await minimum.blur();
+    await expect(ignore).toBeDisabled();
+    await save.click();
+    await expect.poll(() => saved?.limits?.rwkvReviewMinimum?.deckOverride).toBe(0);
+    expect(saved?.configs.at(-1)?.config?.rwkvReviewMinimumReviewsPerDay).toBe(40);
+
+    await page.reload();
+    await expect(deck).toHaveAttribute("aria-pressed", "true");
+    await expect(minimum).toHaveValue("0");
+    await today.click();
+    await minimum.fill("8");
+    await minimum.blur();
+    await expect(ignore).toBeEnabled();
+    await save.click();
+    await expect.poll(() => saved?.limits?.rwkvReviewMinimum?.todayOverride).toBe(8);
+    expect(saved?.limits?.rwkvReviewMinimum?.todayActive).toBe(true);
+    expect(saved?.limits?.rwkvReviewMinimum?.deckOverride).toBe(0);
+    expect(saved?.configs.at(-1)?.config?.rwkvReviewMinimumReviewsPerDay).toBe(40);
+
+    await page.reload();
+    await expect(today).toHaveAttribute("aria-pressed", "true");
+    await expect(minimum).toHaveValue("8");
+    await deck.click();
+    await expect(minimum).toHaveValue("0");
+    await page.locator(".button-bar").getByRole("combobox").click();
+    await page.getByRole("option", { name: /^Other / }).click();
+    await expect(minimum).toHaveValue("0");
+    await preset.click();
+    await expect(preset).toHaveAttribute("aria-pressed", "true");
+    await expect(minimum).toHaveValue("12");
+    await expect(ignore).toBeEnabled();
+    await page.route("**/_anki/setProfileConfigJson", (route) => route.fulfill({ body: Buffer.alloc(0) }));
+    await page.getByRole("switch", { name: "Classic view" }).uncheck();
+    await expect(limits.getByRole("combobox", { name: "Review minimum scope" })).toHaveText("Preset");
+    await expect(limits.getByRole("spinbutton", { name: "Minimum reviews per day", exact: true })).toHaveValue("12");
+    await save.click();
+    await expect.poll(() => saved?.limits?.rwkvReviewMinimum?.deckOverride).toBeUndefined();
+    expect(saved?.limits?.rwkvReviewMinimum?.todayActive).toBe(false);
+    await page.reload();
+    await expect(preset).toHaveAttribute("aria-pressed", "true");
+    await expect(minimum).toHaveValue("12");
+});
+
 test("Daily Limits disables new cards ignoring the minimum while the minimum is 0", async ({ page }) => {
     await page.route("**/_anki/getDeckConfigsForUpdate", async (route) => {
         const response = await route.fetch();
@@ -458,6 +537,7 @@ test(
         await expect(group.getByText("Use Smaller Model", { exact: true })).toHaveCount(0);
         await expect(group).toContainText(/Estimated model state for .*1,000.* cards and .*500.* notes/);
         await expect(group).toContainText("Both schedulers · separate models");
+        await expect(group).toContainText("LogLoss and replay times are based on the November 2026 models.");
         await expect(big).toHaveAccessibleDescription(
             /51\.4 KB.*per card \+ note.*41\.1 MB.*Curve Baseline.*Instant Baseline/,
         );
@@ -1255,36 +1335,74 @@ test("RWKV maintenance actions keep state building and calibration separate", as
     });
     let finishBuild!: () => void;
     const buildFinished = new Promise<void>((resolve) => finishBuild = resolve);
-    await page.route("**/_anki/forceBuildRwkvStateCache", async (route) => {
+    await page.route("**/_anki/updateDeckConfigsAndBuildRwkvStateCache", async (route) => {
+        expect(decodeRequestBody(route.request(), UpdateDeckConfigsRequest).targetDeckId).toBe(1n);
         requests.push("state");
         await buildFinished;
         await route.fulfill({ body: Buffer.alloc(0) });
     });
     let finishCalibration!: () => void;
     const calibrationFinished = new Promise<void>((resolve) => finishCalibration = resolve);
-    await page.route("**/_anki/recomputeRwkvCalibrationData", async (route) => {
+    await page.route("**/_anki/updateDeckConfigsAndPrepareRwkvCalibration", async (route) => {
+        expect(decodeRequestBody(route.request(), UpdateDeckConfigsRequest).targetDeckId).toBe(1n);
         requests.push("calibration");
         await calibrationFinished;
         await route.fulfill({ body: Buffer.alloc(0) });
+    });
+    await page.route("**/_anki/updateDeckConfigsAndRescheduleRwkvCards", async (route) => {
+        const input = decodeRequestBody(route.request(), UpdateDeckConfigsRequest);
+        expect(input.targetDeckId).toBe(1n);
+        expect(input.configs.at(-1)?.config?.rwkvReviewEnabled).toBe(true);
+        requests.push("reschedule");
+        await route.fulfill({ status: 202 });
     });
     await page.goto("/deck-options/1");
     const build = page.getByRole("button", { name: "Build Cache", exact: true });
     const calibration = page.getByRole("button", { name: "Prepare Calibration Data", exact: true });
     await build.click();
-    await expect.poll(() => requests).toEqual(["save", "state"]);
+    await expect.poll(() => requests).toEqual(["state"]);
     await expect(page.getByRole("button", { name: "Rebuilding RWKV State...", exact: true })).toBeDisabled();
     await expect(calibration).toBeDisabled();
     finishBuild();
     await expect(build).toBeEnabled();
-    expect(requests).toEqual(["save", "state"]);
+    expect(requests).toEqual(["state"]);
 
     await calibration.click();
-    await expect.poll(() => requests).toEqual(["save", "state", "save", "calibration"]);
+    await expect.poll(() => requests).toEqual(["state", "calibration"]);
     await expect(page.getByRole("button", { name: "Preparing Calibration Data...", exact: true })).toBeDisabled();
     await expect(build).toBeDisabled();
     finishCalibration();
     await expect(calibration).toBeEnabled();
-    expect(requests).toEqual(["save", "state", "save", "calibration"]);
+    expect(requests).toEqual(["state", "calibration"]);
+
+    await page.getByRole("button", { name: "Reschedule Cards with RWKV-Curve Intervals" }).click();
+    await expect.poll(() => requests).toEqual(["state", "calibration", "reschedule"]);
+});
+
+test("a profile write failure reloads committed settings and keeps the model draft once", async ({ page }) => {
+    await page.route("**/_anki/getDeckConfigsForUpdate", async (route) => {
+        const response = await route.fetch();
+        const data = DeckConfigsForUpdate.fromBinary(await response.body());
+        data.allConfig.find((entry) => entry.config!.id === data.currentDeck!.configId)!
+            .config!.config!.rwkvReviewInstantOrderEnabled = true;
+        data.rwkvProfileSettings = new RwkvProfileSettings({ model: "legacy", statePrecision: "f32" });
+        await route.fulfill({ response, body: Buffer.from(data.toBinary()) });
+    });
+    await page.goto("/deck-options/1");
+    const advanced = page.locator("details.rwkv-advanced > summary");
+    const tiny = page.getByRole("radio", { name: "Tiny", exact: true });
+    await advanced.click();
+    await tiny.check();
+
+    await Promise.all([
+        page.waitForEvent("load"),
+        page.evaluate(() => (window as any).anki.deckOptionsSaved(true)),
+    ]);
+    await advanced.click();
+    await expect(tiny).toBeChecked();
+    await page.reload();
+    await advanced.click();
+    await expect(tiny).not.toBeChecked();
 });
 
 test("FSRS parameter unlock timing survives mounting and unmounting", async ({ page }) => {

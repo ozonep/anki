@@ -21,9 +21,9 @@
 //!   state, in the app's R-only batches of 2,048 (deck counts and queue scoring
 //!   after a build or load).
 //!
-//! Not covered (needs a built app): the Python side (turning 226k native
-//! rows into dataclasses, packing them, progress callbacks, Qt), the cache
-//! metadata JSON, and the deck-list refresh after the dialog closes.
+//! Timings exclude the history RPC round trip, Python progress callbacks,
+//! Qt, the cache metadata JSON and the deck-list refresh after the dialog
+//! closes. The build consumes the same canonical reviews directly.
 //!
 //! ```sh
 //! ANKI_SPEED_COLLECTION=/path/to/copy/collection.anki2 \
@@ -39,7 +39,7 @@
 //!   `tiny-one-new=sm101@D:/models/new/weights.f32.bin` or
 //!   `x=sm72e25+sm101@D:/w.bin` (main model, then the RWKV-Instant model beside
 //!   it). `kind` is a `ModelKind` key; a path replaces the bundled weights of
-//!   that kind. Default `big-pair,small-pair`; `tiny-pair` = SM106 + SM101.
+//!   that kind. Default `big-pair,small-pair`. See `NAMED` for the model pairs.
 //! - `ANKI_SPEED_OPS`: comma list of `build`, `load`, `score`, `state` (default
 //!   `build`). `load` and `score` reuse the store / state of a `build` earlier
 //!   in the process, else the store a previous process left in the work folder,
@@ -47,10 +47,11 @@
 //!   note state bytes (it serializes a snapshot, so keep it out of RAM runs).
 //! - `ANKI_SPEED_ITERATIONS` (default 1): runs of each op in this process;
 //!   iteration 0 of a fresh process is the cold run, later ones are warm.
-//! - `ANKI_SPEED_PRECISION` (default `compact_cards_int8`, the app's default),
-//!   `ANKI_SPEED_CHUNK` (default 16384), `ANKI_SPEED_WORK_DIR` (default
-//!   `<collection folder>/speed-work`), `ANKI_SPEED_OUT` (JSON lines appended
-//!   per run).
+//! - `ANKI_SPEED_PRECISION` defaults to `compact_cards_int8` in the benchmark.
+//!   Set it to `compact_lowrank` to match the desktop default.
+//! - `ANKI_SPEED_CHUNK` defaults to 16384.
+//! - `ANKI_SPEED_WORK_DIR` defaults to `<collection folder>/speed-work`.
+//! - `ANKI_SPEED_OUT` receives one JSON line per run.
 //! - `ANKI_SPEED_DUMP_HISTORY`: write the native history response there
 //!   (collection data; scratch folder only).
 //! - `RAYON_NUM_THREADS`: leave unset to match the app (Rayon's default pool,
@@ -79,35 +80,22 @@ const CHECKPOINT_MAX_AGE_MILLIS: i64 = 8 * 86_400_000;
 /// The app's R-only scoring batch.
 const SCORE_BATCH: usize = 2_048;
 
-/// `(name, main model, RWKV-Instant model beside it)` as
-/// `qt/aqt/rwkv_model.py::runtime_models` picks them since the family wiring
-/// (SM114, 2026-11-13): each size runs only its own models.
+/// (name, main model, optional RWKV-Instant model) matching
+/// `qt/aqt/rwkv_model.py::runtime_models` for each size.
 const NAMED: [(&str, &str, Option<&str>); 13] = [
-    // Big: the show-time big model (SM91s2, "legacy") with the show-time
-    // instant-only big model (SM99); the one-model choice / RWKV-Curve only;
-    // RWKV-Instant alone.
-    ("big-pair", "legacy", Some("sm99")),
-    ("big-one", "legacy", None),
-    ("big-instant", "sm99", None),
-    // Small: the show-time two-head cool-down for Small (SM118) with the
-    // longer Small Instant-Only model (SM113) (SM92 and SM98 earlier); the
-    // one-model choice / RWKV-Curve only (SM118); RWKV-Instant alone
-    // (SM113).
-    ("small-pair", "sm118", Some("sm113")),
-    ("small-one", "sm118", None),
-    ("small-curve", "sm118", None),
-    ("small-instant", "sm113", None),
-    // Tiny: the six-layer Tiny two-head model (SM130) with the six-layer Tiny
-    // Instant-Only model (SM130) since the 2026-11 release candidate (the Tiny
-    // two-head model (SM106) with the longer cool-down for Tiny (SM115) until
-    // then, kept as "tiny4-pair" for comparison); the one-model choice /
-    // RWKV-Curve only; RWKV-Instant alone.
-    ("tiny-pair", "sm130th", Some("sm130io")),
-    ("tiny-one", "sm130th", None),
-    ("tiny-curve", "sm130th", None),
-    ("tiny-instant", "sm130io", None),
+    ("big-pair", "sm187", Some("sm188")),
+    ("big-one", "sm187", None),
+    ("big-instant", "sm188", None),
+    ("small-pair", "sm195th", Some("sm205sio")),
+    ("small-one", "sm195th", None),
+    ("small-curve", "sm195th", None),
+    ("small-instant", "sm205sio", None),
+    ("tiny-pair", "sm217tth", Some("sm217tio")),
+    ("tiny-one", "sm217tth", None),
+    ("tiny-curve", "sm217tth", None),
+    ("tiny-instant", "sm217tio", None),
+    // Earlier models kept for comparison.
     ("tiny4-pair", "sm106", Some("sm115")),
-    // The default small model (SM63) alone, for comparison with the old Small.
     ("sm63-alone", "sm72e25", None),
 ];
 
@@ -415,30 +403,6 @@ fn history_request(col: &Collection) -> RwkvHistoricalReviewInputsRequest {
     }
 }
 
-/// The row `full_review_inputs` builds and `_packed_review_input_row` packs.
-fn replay_inputs(response: &RwkvHistoricalReviewInputsResponse) -> Vec<ReviewInput> {
-    response
-        .reviews
-        .iter()
-        .map(|row| ReviewInput {
-            card_id: row.card_id,
-            note_id: Some(row.note_id),
-            deck_id: Some(row.deck_id),
-            preset_id: Some(row.preset_id),
-            is_query: false,
-            ease: Some(row.ease as u8),
-            duration_millis: Some(row.duration_millis),
-            card_type: Some(row.card_type),
-            day_offset: Some(row.day_offset),
-            current_elapsed_days: Some(row.elapsed_days),
-            current_elapsed_seconds: Some(row.elapsed_seconds),
-            target_retentions: [None; 4],
-            enforce_grade_order: true,
-            show_millis: None,
-        })
-        .collect()
-}
-
 /// `_encode_int_map_binary`: u32 count, then sorted (i64 key, i64 value),
 /// little endian.
 fn int_map<V: Copy + Into<i64>>(values: &HashMap<i64, V>) -> Vec<u8> {
@@ -553,9 +517,7 @@ fn build(
         // it in the scratch folder, never commit it.
         fs::write(path, prost::Message::encode_to_vec(&response)).unwrap();
     }
-    let phase = Instant::now();
-    let reviews = replay_inputs(&response);
-    let convert_ms = ms(phase);
+    let reviews = &response.reviews;
     let phase = Instant::now();
     let mut runtime = spec.load(precision);
     let load_ms = ms(phase);
@@ -571,6 +533,11 @@ fn build(
     if !reviews.is_empty() {
         endpoints.push(reviews.len());
     }
+    let phase = Instant::now();
+    let mut replay =
+        super::RwkvStateBuild::prepare(reviews.iter().map(|row| Ok(row.card_id)), &endpoints)
+            .unwrap();
+    let convert_ms = ms(phase);
     let mut head = None;
     let mut replay_ms = 0.0;
     let mut checkpoint_ms = 0.0;
@@ -581,9 +548,12 @@ fn build(
             .min(reviews.len())
             .min(endpoints[endpoint]);
         let phase = Instant::now();
-        runtime
-            .warm_up_reviews(reviews[processed..end].to_vec(), false)
+        let inputs = reviews[processed..end]
+            .iter()
+            .map(super::runtime::replay_input)
+            .collect::<std::io::Result<Vec<_>>>()
             .unwrap();
+        replay.advance_rows(&mut runtime, &inputs).unwrap();
         replay_ms += ms(phase);
         processed = end;
         if processed == endpoints[endpoint] {
@@ -721,7 +691,7 @@ fn score_inputs(
                 current_elapsed_seconds: Some((now - row.review_id / 1000).max(0)),
                 target_retentions: [Some(0.9); 4],
                 enforce_grade_order: true,
-                show_millis: None,
+                show_millis: Some(now * 1000),
             }
         })
         .collect()
